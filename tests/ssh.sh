@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-d=$(mktemp -d)
+d=$(mktemp -d "$HOME/.fluxterm-ssh.XXXXXXXX")
 trap 'if [ -n "${pid:-}" ]; then kill "$pid" 2>/dev/null || :; fi; rm -rf "$d"' EXIT
 for key in server client; do ssh-keygen -q -t ed25519 -N '' -f "$d/$key"; done
 port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
