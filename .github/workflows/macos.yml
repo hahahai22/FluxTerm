@@ -146,5 +146,5 @@ jobs:
           if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --silent 2>/dev/null; then
             echo "Tag already exists. Refusing to replace it."; exit 1
           fi
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$source" --title "FluxTerm $tag" --notes-file ../.github/packaging/notes.md "${files[@]}" SHA256SUMS.txt
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "FluxTerm $tag" --notes-file ../.github/packaging/notes.md "${files[@]}" SHA256SUMS.txt
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url,assets,isDraft --jq '{url,isDraft,files:[.assets[].name]}'
