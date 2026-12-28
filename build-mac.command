@@ -28,6 +28,7 @@ lipo "$exe" -verify_arch arm64 x86_64
 lipo -info "$exe"
 bash macos/check-links.sh "$exe"
 plutil -lint "$app/Contents/Info.plist"
+test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$app/Contents/Info.plist")" = "0.6.1"
 codesign --force --sign - "$app"
 codesign --verify --strict --verbose "$app"
 ln -s /Applications "$stage/Applications"
