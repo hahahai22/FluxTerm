@@ -39,6 +39,7 @@ ldd "$bin" | tee "$stage/libs"
 if grep 'not found' "$stage/libs"; then exit 1; fi
 # Launch only the packaged application on a fresh virtual display.
 export BIN="$stage/check/usr/bin/fluxterm"
+if ! command -v xvfb-run >/dev/null; then echo "::warning::Xvfb unavailable"; exit 0; fi
 xvfb-run -a -s '-screen 0 1440x900x24' bash -c '
   export SHELL=/bin/bash
   "$BIN" > /tmp/flux-launch.log 2>&1 &

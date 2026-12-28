@@ -3,34 +3,52 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['.github/release-version']
+    paths: ['.github/release-version', '.github/packaging/linux-libraries.sh']
 permissions:
   contents: read
+  actions: read
 concurrency:
-  group: fluxterm-release-${{ github.ref }}
+  group: fluxterm-release-${{ github.sha }}
   cancel-in-progress: false
 jobs:
   version:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.check.outputs.version }}
+      matrix: ${{ steps.check.outputs.matrix }}
+      previous: ${{ steps.check.outputs.previous }}
+      source: ${{ steps.check.outputs.source }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MESSAGE: ${{ github.event.head_commit.message }}
         run: |
           v=$(cat .github/release-version)
           [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           grep -Fx "version=\"$v\"" Cargo.toml
           echo "version=$v" >> "$GITHUB_OUTPUT"
+          source=$GITHUB_SHA
+          matrix='{"include":[{"runner":"macos-26","platform":"macos"},{"runner":"ubuntu-22.04","platform":"linux"},{"runner":"windows-2022","platform":"windows"}]}'
+          if [[ "$MESSAGE" =~ ^Rebuild[[:space:]]Linux[[:space:]]for[[:space:]]run[[:space:]]([0-9]+)$ ]]; then
+            prior=${BASH_REMATCH[1]}
+            source=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$prior" --jq 'select(.head_branch == "main" and .event == "push" and .path == ".github/workflows/macos.yml") | .head_sha')
+            [[ "$source" =~ ^[a-f0-9]{40}$ ]]
+            git merge-base --is-ancestor "$source" HEAD
+            git diff --exit-code "$source" HEAD -- . ':!.github/workflows/macos.yml' ':!.github/packaging/linux*.sh'
+            echo "previous=$prior" >> "$GITHUB_OUTPUT"
+            matrix='{"include":[{"runner":"ubuntu-22.04","platform":"linux"}]}'
+          fi
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "source=$source" >> "$GITHUB_OUTPUT"
   build:
     needs: version
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - {runner: macos-26, platform: macos}
-          - {runner: ubuntu-22.04, platform: linux}
-          - {runner: windows-2022, platform: windows}
+      matrix: ${{ fromJSON(needs.version.outputs.matrix) }}
     name: ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
@@ -47,9 +65,7 @@ jobs:
           rustup override set 1.91.1
       - name: Linux libraries
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libxkbcommon-x11-dev libfontconfig1-dev libxcb1-dev libwayland-dev libx11-dev libx11-xcb-dev libvulkan-dev mesa-vulkan-drivers xvfb xauth imagemagick fonts-noto-cjk
+        run: bash .github/packaging/linux-libraries.sh
       - name: Windows shader compiler
         if: runner.os == 'Windows'
         run: |
@@ -92,6 +108,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -103,11 +120,23 @@ jobs:
           pattern: package-*
           path: assets
           merge-multiple: true
+      - name: Restore matching macOS and Windows builds
+        if: needs.version.outputs.previous != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRIOR: ${{ needs.version.outputs.previous }}
+        run: |
+          set -eu
+          for platform in macos windows; do
+            test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PRIOR/jobs" --jq ".jobs[] | select(.name == \"$platform\") | .conclusion")" = success
+            gh run download "$PRIOR" --name "package-$platform" --dir assets
+          done
       - name: Verify and publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          source=${{ needs.version.outputs.source }}
           cd assets
           files=("FluxTerm-$VERSION-macos-universal.dmg" "FluxTerm-$VERSION-windows-x64.zip" "FluxTerm-$VERSION-windows-x64.exe" "FluxTerm-$VERSION-linux-x86_64.tar.gz" "fluxterm_${VERSION}_amd64.deb")
           for asset in "${files[@]}"; do test -s "$asset"; done
@@ -117,5 +146,5 @@ jobs:
           if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --silent 2>/dev/null; then
             echo "Tag already exists. Refusing to replace it."; exit 1
           fi
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "FluxTerm $tag" --notes-file ../.github/packaging/notes.md "${files[@]}" SHA256SUMS.txt
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$source" --title "FluxTerm $tag" --notes-file ../.github/packaging/notes.md "${files[@]}" SHA256SUMS.txt
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url,assets,isDraft --jq '{url,isDraft,files:[.assets[].name]}'
