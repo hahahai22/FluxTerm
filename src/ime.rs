@@ -85,6 +85,7 @@ impl EntityInputHandler for Desk {
         let had_mark = !self.ime.text.is_empty();
         self.ime.clear();
         if let Some(s) = self.entry.as_mut() {
+            self.error.clear();
             s.push_str(text);
             cx.notify()
         } else if !text.is_empty() {

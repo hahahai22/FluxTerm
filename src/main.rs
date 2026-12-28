@@ -158,6 +158,14 @@ impl Desk {
             Err(e) => self.error = e.to_string(),
         }
     }
+    fn submit_entry(&mut self) {
+        if let Some(s) = self.entry.clone() {
+            match fluxterm::ssh::Endpoint::parse(&s) {
+                Err(e) => self.error = e.to_string(),
+                Ok(_) => self.add(s.trim(), false),
+            }
+        }
+    }
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         let key = k.key.as_str();
@@ -191,6 +199,7 @@ impl Desk {
             cx.notify()
         }
         if let Some(mut s) = self.entry.take() {
+            self.error.clear();
             if m.platform && key == "v" {
                 if let Some(v) = cx.read_from_clipboard().and_then(|x| x.text()) {
                     s.push_str(v.trim())
@@ -204,12 +213,9 @@ impl Desk {
                     return;
                 }
                 "enter" => {
-                    if let Err(e) = fluxterm::ssh::Endpoint::parse(&s) {
-                        self.error = e.to_string()
-                    } else {
-                        self.add(s.trim(), false);
-                        return;
-                    }
+                    self.entry = Some(s);
+                    self.submit_entry();
+                    return;
                 }
                 "backspace" => {
                     s.pop();
@@ -237,6 +243,7 @@ impl Desk {
                 }
                 "t" => {
                     self.ime.clear();
+                    self.error.clear();
                     self.entry = Some(String::new())
                 }
                 "d" => {
@@ -628,6 +635,7 @@ impl Render for Desk {
                 .child("＋ SSH")
                 .on_click(cx.listener(|s, _, _, cx| {
                     s.ime.clear();
+                    s.error.clear();
                     s.entry = Some(String::new());
                     cx.notify()
                 })),
@@ -735,16 +743,21 @@ impl Render for Desk {
         if side > 0. {
             body = body.child(self.sidebar(side, cx))
         }
-        if let Some(s) = &self.entry {
-            self.anchor = (80. + s.len() as f32 * 7.84, height - 26.)
+        let panel = 480f32.min(width - 24.);
+        let x = (width - panel) / 2.;
+        let limit = ((panel - 74.) / 7.84) as usize;
+        let addr = self.entry.as_ref().map(|s| {
+            s.chars()
+                .skip(s.chars().count().saturating_sub(limit))
+                .collect::<String>()
+        });
+        if let Some(s) = &addr {
+            self.anchor = (x + 29. + s.chars().count() as f32 * 7.84, 129.)
         }
         let entity = cx.entity();
         let focus = self.focus.clone();
-        let status = if let Some(s) = &self.entry {
-            format!(
-                "SSH  ›  {s}▎    user@host:端口 / 别名   回车连接   Esc 取消    {}",
-                self.error
-            )
+        let status = if self.entry.is_some() {
+            "回车连接    Esc 取消    登录密码请在终端提示后输入".into()
         } else if !self.error.is_empty() {
             self.error.clone()
         } else if self.panes[self.active].ended {
@@ -784,6 +797,91 @@ impl Render for Desk {
                 .absolute()
                 .inset_0(),
             )
+            .when_some(addr, |root, s| {
+                root.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(0x03071088))
+                        .occlude()
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(x))
+                                .top(px(66.))
+                                .w(px(panel))
+                                .p(px(18.))
+                                .rounded_lg()
+                                .bg(rgb(0x15212c))
+                                .child(div().text_color(rgb(0x7cdec8)).child("新建 SSH 连接"))
+                                .child(
+                                    div()
+                                        .mt(px(14.))
+                                        .p(px(10.))
+                                        .bg(rgb(0x0b1018))
+                                        .rounded_md()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(if s.is_empty() {
+                                            "▎用户名@主机:端口 或 SSH 别名".to_string()
+                                        } else {
+                                            format!("{s}▎")
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .mt_2()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(if self.error.is_empty() {
+                                            0x9caebe
+                                        } else {
+                                            0xffab96
+                                        }))
+                                        .child(if self.error.is_empty() {
+                                            "例如  node-08  或  ssh -p 2222 dev@node-08".to_string()
+                                        } else {
+                                            self.error.clone()
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .justify_end()
+                                        .gap_3()
+                                        .mt_4()
+                                        .child(
+                                            div()
+                                                .id("ssh-cancel")
+                                                .cursor_pointer()
+                                                .px_3()
+                                                .py_1()
+                                                .child("取消")
+                                                .on_click(cx.listener(|s, _, _, cx| {
+                                                    s.entry = None;
+                                                    s.ime.clear();
+                                                    s.error.clear();
+                                                    cx.notify()
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("ssh-open")
+                                                .cursor_pointer()
+                                                .px_3()
+                                                .py_1()
+                                                .rounded_md()
+                                                .bg(rgb(0x7cdec8))
+                                                .text_color(rgb(0x0b141b))
+                                                .child("连接")
+                                                .on_click(cx.listener(|s, _, _, cx| {
+                                                    s.submit_entry();
+                                                    cx.notify()
+                                                })),
+                                        ),
+                                ),
+                        ),
+                )
+            })
             .when(!self.ime.text.is_empty(), |root| {
                 root.child(
                     div()
