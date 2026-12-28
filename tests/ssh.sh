@@ -44,4 +44,4 @@ fi
 exec /usr/bin/ssh -F "$d/config" "\$@"
 END
 export FT_TEST_KEY="$d/client" FT_HIDDEN_KEY="$d/moved"
-cargo test --locked --no-default-features --test transport -- --ignored
+cargo test --locked --no-default-features --test transport -- --ignored --nocapture

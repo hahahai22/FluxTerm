@@ -1,10 +1,10 @@
-# FluxTerm 0.6.1
+# FluxTerm 0.7.0
 
 面向 GPU 算子开发、推理服务部署和 AI Infra 的 macOS 原生终端。Rust、GPUI、Alacritty、Tokio、系统 OpenSSH。应用不使用浏览器或本机 Web 服务。
 
 ## 安装与运行
 
-在 Actions 里下载成功构建的 FluxTerm-0.6.1-macOS，解压，打开 DMG，将 FluxTerm 拖到应用程序。支持 macOS 13+，Intel 与 Apple Silicon 通用。仅本地临时签名，尚未做 Apple Developer ID 签名或公证。请遵守设备安全设置。
+在 Actions 里下载成功构建的 FluxTerm-0.7.0-macOS，解压，打开 DMG，将 FluxTerm 拖到应用程序。支持 macOS 13+，Intel 与 Apple Silicon 通用。仅本地临时签名，尚未做 Apple Developer ID 签名或公证。请遵守设备安全设置。
 
 ## SSH
 
@@ -33,3 +33,9 @@
 - src/lib.rs 用后台线程读取和解析 PTY。src/ssh.rs 解析地址并管理控制目录。src/monitor.rs 和内嵌 probe.sh 负责采集和格式化。
 - 核心测试用 cargo test --locked --no-default-features --lib。macOS 上 cargo test --locked --bin fluxterm 覆盖输入法组合范围。sh tests/smoke.sh 使用模拟硬件输出。
 - Linux 上 sh tests/ssh.sh 需要 Python 3、OpenSSH 和 util-linux。测试只监听回环地址，使用临时密钥，以远端 script 提供交互终端。完成认证后移走测试私钥，再验证监控能通过已有连接读取远端信息。生产代码使用 ssh -tt。
+
+## 容器管理
+
+右栏按容器展示运行状态、CPU、内存用量及占限额比例。运行中的容器排在前面。展开「管理」，运行中的容器可停止、重启、强制终止，已退出或已创建的容器可启动。暂停和其他过渡状态仅显示。每次操作需要点击确认，Esc 取消。强制终止使用 kill，可能丢失未保存的进度。没有删除、提权或自动重试。操作前会按完整 ID 校验名称和状态，完成后刷新。远端操作要求当前 SSH 复用通道有效。登录用户须有相应引擎权限。
+
+Linux 上使用 nvidia-smi 的计算进程显存与 /proc 中的 cgroup 全长容器 ID 匹配，按 GPU 汇总。显示的是可归属的进程显存，不代表 SM 利用率。权限受限、MIG、MPS 或引擎和采集器不在同一主机等情况可能漏计。横线表示没有可归属的数据。容器内存百分比以引擎返回值为准。

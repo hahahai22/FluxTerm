@@ -25,12 +25,118 @@ pub struct Snapshot {
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Container {
+    pub id: String,
+    pub vram: String,
     pub engine: String,
     pub name: String,
     pub status: String,
     pub usage: String,
     pub mem: String,
     pub percent: String,
+}
+fn valid_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Action {
+    Start,
+    Stop,
+    Restart,
+    Kill,
+}
+impl Action {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Start => "启动",
+            Self::Stop => "停止",
+            Self::Restart => "重启",
+            Self::Kill => "强制终止",
+        }
+    }
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Restart => "restart",
+            Self::Kill => "kill",
+        }
+    }
+}
+impl Container {
+    pub fn actions(&self) -> &'static [Action] {
+        use Action::*;
+        if !valid_id(&self.id) || !valid_container(&self.engine, &self.name) {
+            return &[];
+        }
+        match self.status.as_str() {
+            "running" => &[Stop, Restart, Kill],
+            "created" | "exited" | "configured" | "stopped" => &[Start],
+            _ => &[],
+        }
+    }
+    pub fn state(&self) -> &str {
+        match self.status.as_str() {
+            "running" => "运行中",
+            "exited" | "stopped" => "已停止",
+            "configured" | "created" => "未启动",
+            "paused" => "已暂停",
+            "restarting" => "重启中",
+            other => other,
+        }
+    }
+}
+pub async fn control(host: &str, link: Option<&Link>, c: &Container, action: Action) -> Result<()> {
+    ensure!(c.actions().contains(&action), "不支持此状态或容器");
+    let mut cmd = if host == "local" {
+        Command::new("/bin/sh")
+    } else {
+        let socket = link.ok_or_else(|| anyhow::anyhow!("未连接"))?.socket();
+        ensure!(socket.exists(), "SSH 已断开");
+        let mut ssh = Command::new("ssh");
+        ssh.arg("-S")
+            .arg(socket)
+            .args([
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ProxyCommand=/usr/bin/false",
+                "-o",
+                "StrictHostKeyChecking=yes",
+            ])
+            .args(Endpoint::parse(host)?.args())
+            .arg("sh");
+        ssh
+    };
+    cmd.args(["-s", "--", &c.engine, &c.id, &c.name, action.verb()]);
+    let output = time::timeout(Duration::from_secs(60), async {
+        let mut child = cmd
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(include_bytes!("control.sh")).await?;
+        drop(stdin);
+        child.wait_with_output().await
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("操作超时，结果未知，请刷新查看"))??;
+    ensure!(
+        output.status.success(),
+        "{} {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+            .trim()
+            .chars()
+            .take(180)
+            .collect::<String>()
+    );
+    Ok(())
 }
 pub fn valid_container(engine: &str, name: &str) -> bool {
     matches!(engine, "docker" | "podman")
@@ -68,6 +174,8 @@ impl Snapshot {
         let mut load = "";
         let mut used = Some(0.);
         let mut total = Some(0.);
+        let mut ids = std::collections::HashMap::new();
+        let mut vram = std::collections::BTreeMap::new();
         for l in log.lines() {
             let parts: Vec<_> = l.split('|').map(str::trim).collect();
             match parts.as_slice() {
@@ -81,7 +189,8 @@ impl Snapshot {
                     a.capacity = memory(n, d);
                     a.ram = value(ratio(n, d), "%", 1);
                 }
-                ["GPU", idx, _, model, u, m, c, w, cap, temp] => {
+                ["GPU", idx, uuid, model, u, m, c, w, cap, temp] => {
+                    ids.insert(*uuid, *idx);
                     let n = number(m).map(|v| v / 1024.);
                     let d = number(c).map(|v| v / 1024.);
                     used = used.zip(n).map(|(x, y)| x + y);
@@ -105,7 +214,26 @@ impl Snapshot {
                         value(number(cap), " W", 0)
                     ));
                 }
+                ["VRAM", id, uuid, mib] if valid_id(id) => {
+                    if let Some(v) = number(mib) {
+                        *vram.entry((*id, *uuid)).or_insert(0.) += v;
+                    }
+                }
+                ["BOX", e, id, n, status] if valid_container(e, n) && valid_id(id) => {
+                    a.containers.push(Container {
+                        id: id.to_string(),
+                        engine: e.to_string(),
+                        name: n.to_string(),
+                        status: status.to_string(),
+                        usage: "CPU —".into(),
+                        mem: "内存 —".into(),
+                        percent: "—".into(),
+                        vram: "—".into(),
+                    })
+                }
                 ["RUN", e, n, status] if valid_container(e, n) => a.containers.push(Container {
+                    id: String::new(),
+                    vram: "—".into(),
                     engine: e.to_string(),
                     name: n.to_string(),
                     status: status.to_string(),
@@ -131,6 +259,23 @@ impl Snapshot {
                 _ => (),
             }
         }
+        for c in &mut a.containers {
+            if c.status != "running" {
+                continue;
+            }
+            let mut cards = Vec::new();
+            for (&(id, uuid), &mib) in &vram {
+                if id == c.id
+                    && let Some(index) = ids.get(uuid)
+                {
+                    cards.push(format!("#{index} {:.1} GiB", mib / 1024.))
+                }
+            }
+            if !cards.is_empty() {
+                c.vram = cards.join("  ")
+            }
+        }
+        a.containers.sort_by_key(|c| c.status != "running");
         a.cpu = cpu;
         a.cores = format!("{cores} 逻辑核");
         a.load = format!("负载 {load}");
@@ -258,6 +403,22 @@ mod tests {
         assert!(s.ram.contains("37.5%"));
         assert!(s.cpu.starts_with("0.0%"));
         assert!(s.containers[0].usage.contains("232.1%"));
+    }
+    #[test]
+    fn ownership_and_actions() {
+        let id = "a".repeat(64);
+        let id2 = "b".repeat(64);
+        let a = Snapshot::parse(&format!(
+            "GPU|2|gpu-a|H100|50|44000|81920|20|700|40\nVRAM|{id}|gpu-a|1024\nVRAM|{id}|gpu-a|512\nBOX|docker|{id2}|dev|exited\nBOX|podman|{id}|serve|running\nCTR|podman|serve|123%|12GiB / 32GiB|37%"
+        ));
+        assert_eq!(a.containers[0].vram, "#2 1.5 GiB");
+        assert_eq!(
+            a.containers[0].actions(),
+            [Action::Stop, Action::Restart, Action::Kill]
+        );
+        assert_eq!(a.containers[1].actions(), [Action::Start]);
+        assert_eq!(a.containers[1].vram, "—");
+        assert!(!valid_id("a;touch"));
     }
     #[test]
     fn containers() {

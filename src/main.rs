@@ -1,3 +1,4 @@
+mod containers;
 mod ime;
 use alacritty_terminal::vte::ansi::Color;
 use alacritty_terminal::vte::ansi::NamedColor;
@@ -104,6 +105,10 @@ struct Desk {
     hidden: bool,
     visible: bool,
     details: bool,
+    manage: Option<String>,
+    pending: Option<(fluxterm::monitor::Container, fluxterm::monitor::Action)>,
+    busy: bool,
+    message: String,
     hosts: Option<fluxterm::config::Hosts>,
     scan: u64,
     tabs: ScrollHandle,
@@ -157,6 +162,8 @@ impl Desk {
         self.active = next;
         self.peer = peer;
         if active == i {
+            self.manage = None;
+            self.pending = None;
             self.ime.clear();
             self.error.clear();
             self.wheel = 0.;
@@ -188,6 +195,8 @@ impl Desk {
     }
     fn select(&mut self, i: usize) {
         if self.active != i {
+            self.manage = None;
+            self.pending = None;
             self.ime.clear();
             self.entry = None;
             self.error.clear();
@@ -259,6 +268,14 @@ impl Desk {
         let k = &e.keystroke;
         let key = k.key.as_str();
         let m = k.modifiers;
+        if self.pending.is_some() {
+            cx.stop_propagation();
+            if key == "escape" {
+                self.pending = None;
+                cx.notify()
+            }
+            return;
+        }
         // Printable text must reach the macOS input context once, including Space.
         if !m.platform
             && !m.control
@@ -651,46 +668,39 @@ impl Desk {
                 format!("容器 · {}", a.containers.len()),
                 a.engines.join(" / "),
             ));
-        for (i, c) in a.containers.iter().enumerate() {
-            let target = (c.engine.clone(), c.name.clone());
-            let h = host.clone();
-            side = side
-                .child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .mt_2()
-                        .child(
+        if !self.message.is_empty() {
+            side = side.child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(0xc7d3df))
+                    .bg(rgb(0x202936))
+                    .rounded_md()
+                    .p_2()
+                    .child(self.message.clone())
+                    .when(!self.busy, |d| {
+                        d.child(
                             div()
-                                .flex_1()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(c.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .id(("enter", i))
+                                .id("clear-result")
                                 .cursor_pointer()
                                 .text_color(rgb(0x75dabe))
-                                .child("进入 ↗")
-                                .on_click(cx.listener(move |s, _, _, cx| {
-                                    s.launch(&h, Some(target.clone()), true);
+                                .child("关闭")
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.message.clear();
                                     cx.notify()
                                 })),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .pb_2()
-                        .border_b_1()
-                        .border_color(rgb(0x25303c))
-                        .child(small(c.usage.clone()))
-                        .child(small(c.mem.clone()))
-                        .child(small(c.percent.clone())),
-                );
+                        )
+                    }),
+            );
+        }
+        for c in &a.containers {
+            side = side.child(self.container_row(c, cx))
+        }
+        if a.containers.is_empty() {
+            side = side.child(small(if a.engines.is_empty() {
+                "未连接 Docker / Podman，请检查权限"
+            } else {
+                "暂无容器"
+            }))
         }
         side = side.child(
             div()
@@ -1066,6 +1076,9 @@ impl Render for Desk {
                         ),
                 )
             })
+            .when_some(self.pending.as_ref(), |root, (c, action)| {
+                root.child(self.confirm_box(c, *action, x, panel, cx))
+            })
             .when(!self.ime.text.is_empty(), |root| {
                 root.child(
                     div()
@@ -1157,6 +1170,10 @@ fn main() {
                         hidden: false,
                         visible: false,
                         details: false,
+                        manage: None,
+                        pending: None,
+                        busy: false,
+                        message: String::new(),
                         hosts: None,
                         scan: 0,
                         tabs: ScrollHandle::new(),

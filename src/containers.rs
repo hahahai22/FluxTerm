@@ -1,0 +1,243 @@
+use super::{Desk, small};
+use fluxterm::monitor::{Action, Container, control};
+use gpui::{prelude::*, *};
+
+impl Desk {
+    pub(super) fn container_row(&self, c: &Container, cx: &mut Context<Self>) -> Div {
+        let host = self.panes[self.active].host.clone();
+        let running = c.status == "running";
+        let key = format!("{}-{}", c.engine, c.id);
+        let expanded = self.manage.as_ref() == Some(&key);
+        let target = (c.engine.clone(), c.name.clone());
+        let available =
+            !self.panes[self.active].ended && !self.paused && self.visible && !self.busy;
+        let mut row = div()
+            .flex_none()
+            .py_2()
+            .border_b_1()
+            .border_color(rgb(0x25303c))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(c.name.clone()),
+                    )
+                    .child(small(format!("{} · {}", c.engine, c.state())))
+                    .when(running && available, |d| {
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!("enter-{key}")))
+                                .cursor_pointer()
+                                .text_color(rgb(0x75dabe))
+                                .child("进入 ↗")
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.launch(&host, Some(target.clone()), true);
+                                    cx.notify()
+                                })),
+                        )
+                    })
+                    .when(available && !c.actions().is_empty(), |d| {
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!("manage-{key}")))
+                                .cursor_pointer()
+                                .text_color(rgb(0x75dabe))
+                                .child(if expanded { "收起" } else { "管理" })
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.manage = (!expanded).then(|| key.clone());
+                                    cx.notify()
+                                })),
+                        )
+                    }),
+            );
+        if running {
+            row = row
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .child(small(c.usage.clone()))
+                        .child(small(c.mem.clone()))
+                        .child(small(c.percent.clone())),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(0xafcaff))
+                        .child(format!("显存  {}", c.vram)),
+                );
+        }
+        if expanded && available {
+            let mut buttons = div().mt_1().flex().gap_2();
+            for &action in c.actions() {
+                let item = c.clone();
+                let color = if action == Action::Kill {
+                    0xff998e
+                } else {
+                    0xc7d3df
+                };
+                buttons = buttons.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "{}-{}-{}",
+                            c.engine,
+                            c.id,
+                            action.label()
+                        )))
+                        .cursor_pointer()
+                        .rounded_md()
+                        .px_2()
+                        .py_1()
+                        .bg(rgb(0x202d3a))
+                        .hover(|d| d.bg(rgb(0x314150)))
+                        .text_color(rgb(color))
+                        .child(action.label())
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.ime.clear();
+                            s.pending = Some((item.clone(), action));
+                            cx.notify()
+                        })),
+                );
+            }
+            row = row.child(buttons)
+        }
+        row
+    }
+    pub(super) fn confirm_box(
+        &self,
+        c: &Container,
+        action: Action,
+        x: f32,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let warning = match action {
+            Action::Kill => "立即发送 SIGKILL，未保存的训练进度可能丢失。",
+            Action::Stop => "容器内任务将中断，超时后可能被强制终止。",
+            Action::Restart => "运行中的任务将中断，服务会短暂不可用。",
+            Action::Start => "将运行容器原有的启动命令，并占用主机资源。",
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x030710aa))
+            .occlude()
+            .child(
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(90.))
+                    .w(px(width))
+                    .p(px(18.))
+                    .rounded_lg()
+                    .bg(rgb(0x15212c))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
+                        "{}容器 {}？",
+                        action.label(),
+                        c.name
+                    )))
+                    .child(div().mt_2().child(small(format!(
+                        "{} · {} · {}",
+                        self.panes[self.active].host,
+                        c.engine,
+                        &c.id[..12]
+                    ))))
+                    .child(div().mt_2().text_color(rgb(0xffc09b)).child(warning))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_3()
+                            .mt_4()
+                            .child(
+                                div()
+                                    .id("dismiss-control")
+                                    .cursor_pointer()
+                                    .px_3()
+                                    .py_1()
+                                    .child("取消")
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        s.pending = None;
+                                        cx.notify()
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("confirm-control")
+                                    .cursor_pointer()
+                                    .rounded_md()
+                                    .px_3()
+                                    .py_1()
+                                    .bg(rgb(if action == Action::Start {
+                                        0x75dabe
+                                    } else {
+                                        0xffab96
+                                    }))
+                                    .text_color(rgb(0x10151d))
+                                    .child(format!("确认{}", action.label()))
+                                    .on_click(cx.listener(|s, _, _, cx| s.run_control(cx))),
+                            ),
+                    ),
+            )
+    }
+    fn run_control(&mut self, cx: &mut Context<Self>) {
+        let Some((item, action)) = self.pending.take() else {
+            return;
+        };
+        cx.notify();
+        let p = &self.panes[self.active];
+        if self.busy
+            || self.paused
+            || p.ended
+            || !self.visible
+            || !self.stats.as_ref().is_some_and(|snap| {
+                snap.containers.iter().any(|c| {
+                    c.engine == item.engine
+                        && c.id == item.id
+                        && c.name == item.name
+                        && c.status == item.status
+                        && c.actions().contains(&action)
+                })
+            })
+        {
+            self.message = "状态已变，请刷新后重试".into();
+            return;
+        }
+        let host = p.host.clone();
+        let link = p.link.clone();
+        let label = format!(
+            "{} · {} · {} {}",
+            host,
+            item.engine,
+            action.label(),
+            item.name
+        );
+        self.busy = true;
+        self.message = format!("{label} …");
+        self.manage = None;
+        let job = self
+            .rt
+            .spawn(async move { control(&host, link.as_ref(), &item, action).await });
+        cx.spawn(async move |weak, cx| {
+            let result = match job.await {
+                Ok(Ok(())) => format!("{label} · 命令完成"),
+                Ok(Err(e)) => format!("{label} · {e}"),
+                Err(_) => format!("{label} · 结果未知，请刷新"),
+            };
+            let _ = weak.update(cx, |s, cx| {
+                s.busy = false;
+                s.message = result;
+                s.refresh(s.active);
+                cx.notify()
+            });
+        })
+        .detach();
+    }
+}

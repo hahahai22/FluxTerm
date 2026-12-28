@@ -41,12 +41,30 @@ if [ "$amd" = 0 ]; then
  elif command -v amd-smi >/dev/null;then limited amd-smi metric;fi
 fi
 if command -v npu-smi >/dev/null; then limited npu-smi info; fi
+# Map NVIDIA compute processes to exact Docker/Podman IDs on the Linux host.
+# No process arguments or cgroup paths leave the host.
+if [ -r /proc/self/cgroup ] && command -v nvidia-smi >/dev/null; then
+ limited nvidia-smi --query-compute-apps=gpu_uuid,pid,used_gpu_memory --format=csv,noheader,nounits 2>/dev/null |
+ awk -F ', *' 'NF==3 && $2~/^[0-9]+$/ && $3~/^[0-9]+$/ {
+   file="/proc/" $2 "/cgroup"
+   while ((getline line < file)>0) {
+     n=split(line,parts,/[^0-9a-f]+/)
+     for(j=n;j>=1;j--) if(length(parts[j])==64) {
+       print "VRAM|"parts[j]"|"$1"|"$3
+       break
+     }
+     if(j>=1) break
+   }
+   close(file)
+ }'
+fi
 for engine in docker podman; do
  command -v "$engine" >/dev/null || continue
- if list=$(limited "$engine" ps --format '{{.Names}}|{{.Status}}'); then
+ if list=$(limited "$engine" ps -a --no-trunc --format '{{.ID}}|{{.Names}}|{{.State}}'); then
   echo "ENGINE|$engine"
   [ -n "$list" ] || continue
-  printf '%s\n' "$list" | awk -v e="$engine" '{print "RUN|"e"|"$0}'
+  printf '%s\n' "$list" | awk -v e="$engine" -F '|' 'NF==3{print "BOX|"e"|"$1"|"$2"|"tolower($3)}'
+  printf '%s\n' "$list" | grep -qi '|running$' || continue
   if [ "$engine" = docker ];then fmt='{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}|{{.MemPerc}}'
   else fmt='{{.Name}}|{{.CPU}}|{{.MemUsage}}|{{.MemPerc}}';fi
   limited "$engine" stats --no-stream --format "$fmt" | awk -v e="$engine" '{print "CTR|"e"|"$0}'
