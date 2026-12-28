@@ -439,6 +439,7 @@ fn small(s: impl Into<SharedString>) -> Div {
 }
 fn headline(title: String, sub: String) -> Div {
     div()
+        .flex_none()
         .flex()
         .items_center()
         .justify_between()
@@ -452,6 +453,7 @@ fn headline(title: String, sub: String) -> Div {
 }
 fn cells(values: &[String; 5], head: bool) -> Div {
     let mut row = div()
+        .flex_none()
         .flex()
         .items_center()
         .h(px(32.))
@@ -475,6 +477,7 @@ fn cells(values: &[String; 5], head: bool) -> Div {
 }
 fn measure(label: &str, description: &str, metric: &str) -> Div {
     div()
+        .flex_none()
         .flex()
         .items_center()
         .justify_between()
@@ -581,6 +584,7 @@ impl Desk {
                     .flex()
                     .items_center()
                     .h(px(52.))
+                    .flex_none()
                     .border_b_1()
                     .border_color(rgb(0x283441))
                     .child(
@@ -640,14 +644,56 @@ impl Desk {
                 .child(small(a.error.clone()).mt_3())
                 .child("请检查远端 sh 和 SSH 通道，点击 ↻ 重试");
         }
-        side = side.child(headline(format!("GPU · {}", a.gpus.len()), a.power.clone()));
+        let family = |name: &str| {
+            if name.starts_with("昇腾") {
+                "NPU"
+            } else if name.starts_with("海光") {
+                "DCU"
+            } else if name.starts_with("昆仑芯") {
+                "XPU"
+            } else if name.starts_with("寒武纪") {
+                "MLU"
+            } else {
+                "GPU"
+            }
+        };
+        let category =
+            if a.models.is_empty() || a.models.iter().any(|m| family(m) != family(&a.models[0])) {
+                "加速卡"
+            } else {
+                family(&a.models[0])
+            };
+        side = side.child(headline(
+            format!("{category} · {}", a.gpus.len()),
+            a.power.clone(),
+        ));
         if !a.gpus.is_empty() {
-            side = side.child(small(a.model.clone())).child(cells(
-                &["卡号", "利用率", "显存", "功耗", "温度"].map(String::from),
-                true,
-            ));
-            for g in &a.gpus {
-                side = side.child(cells(g, false))
+            let mut groups = Vec::new();
+            for model in &a.models {
+                if groups.contains(&model) {
+                    continue;
+                }
+                groups.push(model);
+                side = side.child(small(model.clone()).mt_1()).child(cells(
+                    &[
+                        "卡号",
+                        if family(model) == "NPU" {
+                            "AICore"
+                        } else {
+                            "利用率"
+                        },
+                        "显存",
+                        "功耗",
+                        "温度",
+                    ]
+                    .map(String::from),
+                    true,
+                ));
+                for (name, g) in a.models.iter().zip(&a.gpus) {
+                    if name == model {
+                        side = side.child(cells(g, false))
+                    }
+                }
             }
             side = side.child(
                 div()
@@ -658,7 +704,7 @@ impl Desk {
                     .child(small(a.total.clone())),
             );
         } else {
-            side = side.child(small("未读到 GPU 指标"))
+            side = side.child(small("未读到加速卡指标"))
         }
         side = side
             .child(headline("主机".into(), a.cores.clone()))

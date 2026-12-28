@@ -1,10 +1,10 @@
-# FluxTerm 0.7.0
+# FluxTerm 0.7.1
 
 面向 GPU 算子开发、推理服务部署和 AI Infra 的 macOS 原生终端。Rust、GPUI、Alacritty、Tokio、系统 OpenSSH。应用不使用浏览器或本机 Web 服务。
 
 ## 安装与运行
 
-在 Actions 里下载成功构建的 FluxTerm-0.7.0-macOS，解压，打开 DMG，将 FluxTerm 拖到应用程序。支持 macOS 13+，Intel 与 Apple Silicon 通用。仅本地临时签名，尚未做 Apple Developer ID 签名或公证。请遵守设备安全设置。
+在 Actions 里下载成功构建的 FluxTerm-0.7.1-macOS，解压，打开 DMG，将 FluxTerm 拖到应用程序。支持 macOS 13+，Intel 与 Apple Silicon 通用。仅本地临时签名，尚未做 Apple Developer ID 签名或公证。请遵守设备安全设置。
 
 ## SSH
 
@@ -39,3 +39,18 @@
 右栏按容器展示运行状态、CPU、内存用量及占限额比例。运行中的容器排在前面。展开「管理」，运行中的容器可停止、重启、强制终止，已退出或已创建的容器可启动。暂停和其他过渡状态仅显示。每次操作需要点击确认，Esc 取消。强制终止使用 kill，可能丢失未保存的进度。没有删除、提权或自动重试。操作前会按完整 ID 校验名称和状态，完成后刷新。远端操作要求当前 SSH 复用通道有效。登录用户须有相应引擎权限。
 
 Linux 上使用 nvidia-smi 的计算进程显存与 /proc 中的 cgroup 全长容器 ID 匹配，按 GPU 汇总。显示的是可归属的进程显存，不代表 SM 利用率。权限受限、MIG、MPS 或引擎和采集器不在同一主机等情况可能漏计。横线表示没有可归属的数据。容器内存百分比以引擎返回值为准。
+
+## 多厂商加速卡
+
+在目标主机上自动查找已有驱动接口。无需给 Mac 另装采集服务。不同型号分组，设备号按驱动显示。没有可靠读数显示为「—」，容量或功耗不全时不计算对应总数。
+
+| 设备 | 采集接口 |
+|---|---|
+| NVIDIA GPU | nvidia-smi 与 Linux 进程 cgroup |
+| AMD GPU | Linux DRM sysfs，未读到时尝试 rocm-smi 或 amd-smi |
+| 海光 DCU | hy-smi 表头中的 DCU%、VRAM%、温度和功耗。仅有百分比时不推算容量 |
+| 华为昇腾 NPU | npu-smi info 的 AICore、温度、功耗、HBM 或单列设备内存 |
+| 昆仑芯 XPU | xpu_smi 或 xpu-smi 的 XPU-Util 和全局显存，不累计 L3 |
+| 寒武纪 MLU | cnmon 双行表格 |
+
+多厂商适配使用示例输出验证，驱动版本和多芯片板卡可能有格式差异。仅 NVIDIA 实现容器显存归属，其余引擎照常显示容器 CPU、内存和管理入口。

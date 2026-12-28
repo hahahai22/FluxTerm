@@ -1,5 +1,5 @@
 #!/bin/sh
-export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/rocm/bin:/opt/hyhal/bin:/opt/dtk/bin:/usr/local/Ascend/driver/tools:/usr/local/Ascend/driver/tools/npu-smi:/usr/local/neuware/bin:/usr/local/xpu/bin"
 export LC_ALL=C
 limited() {
  if command -v timeout >/dev/null; then timeout 5 "$@"; else "$@"; fi
@@ -36,11 +36,20 @@ for d in /sys/class/drm/card[0-9]*/device; do
  [ -n "$watt" ] || watt=$(readnum "$hw/power1_input" 1000000)
  echo "GPU|$idx|amd-$idx|AMD $model|$(cat "$d/gpu_busy_percent")|$(readnum "$d/mem_info_vram_used" 1048576)|$(readnum "$d/mem_info_vram_total" 1048576)|$watt|$(readnum "$hw/power1_cap" 1000000)|$(readnum "$hw/temp1_input" 1000)"
 done
+vendor(){
+ kind=$1; shift
+ command -v "$1" >/dev/null || return 0
+ limited "$@" | awk -v k="$kind" 'BEGIN{print "ACC|"k"|"} NR<=2048 {print "ACC|"k"|"$0}'
+}
 if [ "$amd" = 0 ]; then
- if command -v rocm-smi >/dev/null;then limited rocm-smi --showuse --showmemuse --showtemp --showpower
- elif command -v amd-smi >/dev/null;then limited amd-smi metric;fi
+ if command -v rocm-smi >/dev/null;then vendor AMD rocm-smi --showuse --showmeminfo vram --showtemp --showpower
+ elif command -v amd-smi >/dev/null; then vendor AMD amd-smi metric; fi
 fi
-if command -v npu-smi >/dev/null; then limited npu-smi info; fi
+vendor DCU hy-smi
+vendor NPU npu-smi info
+if command -v xpu_smi >/dev/null; then vendor XPU xpu_smi
+else vendor XPU xpu-smi; fi
+vendor MLU cnmon
 # Map NVIDIA compute processes to exact Docker/Podman IDs on the Linux host.
 # No process arguments or cgroup paths leave the host.
 if [ -r /proc/self/cgroup ] && command -v nvidia-smi >/dev/null; then

@@ -8,6 +8,7 @@ pub type Wake = mpsc::Sender<()>;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
     pub gpus: Vec<[String; 5]>,
+    pub models: Vec<String>,
     pub gpu_info: Vec<String>,
     pub total: String,
     pub power: String,
@@ -167,6 +168,7 @@ fn memory(n: Option<f64>, d: Option<f64>) -> String {
 }
 impl Snapshot {
     pub fn parse(log: &str) -> Self {
+        let log = crate::accelerators::normalize(log);
         let mut a = Self::default();
         let mut watts = Some(0.);
         let mut cpu = "—".to_string();
@@ -191,7 +193,8 @@ impl Snapshot {
                 }
                 ["GPU", idx, uuid, model, u, m, c, w, cap, temp] => {
                     ids.insert(*uuid, *idx);
-                    let n = number(m).map(|v| v / 1024.);
+                    a.models.push(model.to_string());
+                    let n = number(m).filter(|_| !m.ends_with('%')).map(|v| v / 1024.);
                     let d = number(c).map(|v| v / 1024.);
                     used = used.zip(n).map(|(x, y)| x + y);
                     total = total.zip(d).map(|(x, y)| x + y);
@@ -204,7 +207,15 @@ impl Snapshot {
                     a.gpus.push([
                         format!("#{idx}"),
                         value(number(u), "%", 0),
-                        value(ratio(n, d), "%", 0),
+                        value(
+                            if m.ends_with('%') {
+                                number(m)
+                            } else {
+                                ratio(n, d)
+                            },
+                            "%",
+                            0,
+                        ),
                         value(number(w), " W", 0),
                         value(number(temp), "°C", 0),
                     ]);
@@ -280,7 +291,11 @@ impl Snapshot {
         a.cores = format!("{cores} 逻辑核");
         a.load = format!("负载 {load}");
         if !a.gpus.is_empty() {
-            a.total = memory(used, total);
+            a.total = if total.is_some() && used.is_some() {
+                memory(used, total)
+            } else {
+                "—".into()
+            };
             a.power = format!("总功耗 {}", value(watts, " W", 0))
         }
         a
