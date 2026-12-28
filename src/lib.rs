@@ -1,3 +1,4 @@
+pub mod config;
 pub mod ssh;
 use alacritty_terminal::{
     index::{Column, Line, Point},

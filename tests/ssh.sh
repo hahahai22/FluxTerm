@@ -19,6 +19,9 @@ END
 pid=$!
 sleep 0.4
 echo "[127.0.0.1]:$port $(cat "$d/server.pub")" > "$d/known"
+mkdir -p "$d/.ssh"
+export FT_CONFIG_HOME="$d"
+printf "Include ../config\n" > "$d/.ssh/config"
 cat > "$d/config" <<END
 Host lab
  HostName 127.0.0.1

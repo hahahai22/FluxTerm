@@ -4,10 +4,14 @@ use std::{thread, time::Duration};
 #[ignore = "run via tests/ssh.sh on Linux with loopback sshd"]
 fn transport() {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let snap = rt.block_on(monitor::sample("lab")).unwrap();
+    let home = std::path::PathBuf::from(std::env::var_os("FT_CONFIG_HOME").unwrap());
+    let hosts = fluxterm::config::Hosts::load(&home);
+    assert_eq!(hosts.names, ["lab"]);
+    let alias = &hosts.names[0];
+    let snap = rt.block_on(monitor::sample(alias)).unwrap();
     assert!(snap.capacity.contains("GiB"));
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    let mut pane = Session::open("lab", tx).unwrap();
+    let mut pane = Session::open(alias, tx).unwrap();
     let link = pane.link.clone().unwrap();
     for _ in 0..100 {
         if link.socket().exists() {
@@ -31,7 +35,7 @@ fn transport() {
     )
     .unwrap();
     let remote = rt
-        .block_on(monitor::sample_via("lab", Some(&link)))
+        .block_on(monitor::sample_via(alias, Some(&link)))
         .unwrap();
     assert_eq!(remote.node, snap.node);
     pane.send("echo flux-$((9*7))\rexit\r");

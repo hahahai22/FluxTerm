@@ -1,12 +1,14 @@
-# FluxTerm 0.6
+# FluxTerm 0.6.1
 
 面向 GPU 算子开发、推理服务部署和 AI Infra 的 macOS 原生终端。Rust、GPUI、Alacritty、Tokio、系统 OpenSSH。应用不使用浏览器或本机 Web 服务。
 
 ## 安装与运行
 
-在 Actions 里下载成功构建的 FluxTerm-0.6-macOS，解压，打开 DMG，将 FluxTerm 拖到应用程序。支持 macOS 13+，Intel 与 Apple Silicon 通用。仅本地临时签名，尚未做 Apple Developer ID 签名或公证。请遵守设备安全设置。
+在 Actions 里下载成功构建的 FluxTerm-0.6.1-macOS，解压，打开 DMG，将 FluxTerm 拖到应用程序。支持 macOS 13+，Intel 与 Apple Silicon 通用。仅本地临时签名，尚未做 Apple Developer ID 签名或公证。请遵守设备安全设置。
 
 ## SSH
+
+每个标签都有 ×，关闭最后一个会退出应用。SSH 面板右上角的 × 只取消新建连接。每次打开面板会从 ~/.ssh/config 及常见 Include 路径读取明确的 Host 别名，可搜索后点击主机直接连接。通配符规则、否定模式不会列为主机，条件配置以系统 OpenSSH 的实际解析为准。
 
 按 ⌘T 或点击 + SSH，输入别名、user@host、user@host:2222 或 ssh -p 2222 user@host 后回车。IPv6 带端口时用 user@[::1]:2222。跳板机、私钥等沿用 ~/.ssh/config。请在终端内核验主机指纹和完成登录。不要在地址栏粘贴密码。
 
@@ -18,7 +20,7 @@
 |---|---|
 | 本地 / 远程 | ⌘N / ⌘T |
 | 同主机分屏 / 切换单双栏 | ⌘D / ⌘S |
-| 聚焦、关闭非最后一个标签 | ⌘1–9、⌘W |
+| 聚焦、关闭标签 | ⌘1–9、⌘W |
 | 拖选复制、粘贴 | ⌘C、⌘V |
 | 监控显示、暂停、重试 | ⌘B、⌘P、⌘R |
 

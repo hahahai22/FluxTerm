@@ -64,6 +64,29 @@ fn row(cells: Vec<fluxterm::Glyph>) -> CachedRow {
     }
     (text.into(), runs)
 }
+fn after_close(
+    active: usize,
+    peer: Option<usize>,
+    closed: usize,
+    len: usize,
+) -> (usize, Option<usize>) {
+    let shift = |n: usize| n - usize::from(n > closed);
+    if active == closed {
+        return (peer.map(shift).unwrap_or(closed.min(len - 2)), None);
+    }
+    (shift(active), peer.filter(|&n| n != closed).map(shift))
+}
+#[cfg(test)]
+mod tab_tests {
+    use super::after_close;
+    #[test]
+    fn tab_close_preserves_selection() {
+        assert_eq!(after_close(2, Some(1), 0, 3), (1, Some(0)));
+        assert_eq!(after_close(2, Some(0), 2, 3), (0, None));
+        assert_eq!(after_close(0, Some(1), 1, 2), (0, None));
+        assert_eq!(after_close(1, None, 1, 2), (0, None));
+    }
+}
 struct Desk {
     panes: Vec<Session>,
     rows: Vec<Vec<CachedRow>>,
@@ -81,10 +104,68 @@ struct Desk {
     hidden: bool,
     visible: bool,
     details: bool,
+    hosts: Option<fluxterm::config::Hosts>,
+    scan: u64,
+    tabs: ScrollHandle,
     entry: Option<String>,
     error: String,
 }
 impl Desk {
+    fn open_ssh(&mut self, cx: &mut Context<Self>) {
+        self.ime.clear();
+        self.error.clear();
+        self.entry = Some(String::new());
+        self.hosts = None;
+        self.scan += 1;
+        let scan = self.scan;
+        let task = cx.background_executor().spawn(async {
+            match std::env::home_dir() {
+                Some(home) => fluxterm::config::Hosts::load(&home),
+                None => Default::default(),
+            }
+        });
+        cx.spawn(async move |weak, cx| {
+            let hosts = task.await;
+            let _ = weak.update(cx, |s, cx| {
+                if s.scan == scan && s.entry.is_some() {
+                    s.hosts = Some(hosts);
+                    cx.notify()
+                }
+            });
+        })
+        .detach();
+        cx.notify()
+    }
+    fn close_dialog(&mut self, cx: &mut Context<Self>) {
+        self.entry = None;
+        self.ime.clear();
+        self.error.clear();
+        cx.notify()
+    }
+    fn close_tab(&mut self, i: usize, cx: &mut Context<Self>) {
+        if i >= self.panes.len() {
+            return;
+        }
+        if self.panes.len() == 1 {
+            cx.quit();
+            return;
+        }
+        let active = self.active;
+        let (next, peer) = after_close(active, self.peer, i, self.panes.len());
+        self.panes.remove(i);
+        self.rows.remove(i);
+        self.active = next;
+        self.peer = peer;
+        if active == i {
+            self.ime.clear();
+            self.error.clear();
+            self.wheel = 0.;
+            self.stats = None;
+            self.refresh(next);
+        }
+        self.tabs.scroll_to_item(next);
+        cx.notify()
+    }
     fn retry(&mut self) {
         let i = self.active;
         if self.panes[i].ended {
@@ -122,6 +203,7 @@ impl Desk {
             self.peer = Some(self.active)
         }
         self.active = i;
+        self.tabs.scroll_to_item(i);
     }
     fn refresh(&mut self, i: usize) {
         self.feed = None;
@@ -162,7 +244,14 @@ impl Desk {
         if let Some(s) = self.entry.clone() {
             match fluxterm::ssh::Endpoint::parse(&s) {
                 Err(e) => self.error = e.to_string(),
-                Ok(_) => self.add(s.trim(), false),
+                Ok(_) => self.add(
+                    if s.trim() == "local" {
+                        "ssh local"
+                    } else {
+                        s.trim()
+                    },
+                    false,
+                ),
             }
         }
     }
@@ -197,6 +286,10 @@ impl Desk {
         cx.stop_propagation();
         if m.platform || m.shift || self.entry.is_some() {
             cx.notify()
+        }
+        if self.entry.is_some() && m.platform && key == "w" {
+            self.close_dialog(cx);
+            return;
         }
         if let Some(mut s) = self.entry.take() {
             self.error.clear();
@@ -241,11 +334,7 @@ impl Desk {
                     self.paused = !self.paused;
                     self.refresh(i)
                 }
-                "t" => {
-                    self.ime.clear();
-                    self.error.clear();
-                    self.entry = Some(String::new())
-                }
+                "t" => self.open_ssh(cx),
                 "d" => {
                     let h = self.panes[i].host.clone();
                     self.add(&h, true)
@@ -258,15 +347,7 @@ impl Desk {
                     }
                 }
                 "r" => self.retry(),
-                "w" if self.panes.len() > 1 => {
-                    self.peer = None;
-                    self.panes.remove(i);
-                    self.rows.remove(i);
-                    self.ime.clear();
-                    self.active = i.min(self.panes.len() - 1);
-                    self.stats = None;
-                    self.refresh(self.active)
-                }
+                "w" => self.close_tab(i, cx),
                 "c" => {
                     if let Some(text) = self.panes[i].selected() {
                         cx.write_to_clipboard(ClipboardItem::new_string(text))
@@ -396,6 +477,64 @@ fn measure(label: &str, description: &str, metric: &str) -> Div {
         )
 }
 impl Desk {
+    fn host_list(&self, height: f32, cx: &mut Context<Self>) -> Div {
+        let mut section = div().mt_3();
+        let Some(h) = self.hosts.as_ref() else {
+            return section.child(small("正在读取 ~/.ssh/config…"));
+        };
+        let query = self
+            .entry
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let mut list = div()
+            .id("config-hosts")
+            .max_h(px((height - 340.).clamp(42., 240.)))
+            .overflow_y_scroll();
+        let mut count = 0;
+        for (i, alias) in h
+            .names
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.to_ascii_lowercase().contains(&query))
+            .take(101)
+        {
+            if count == 100 {
+                list = list.child(small("输入更多字符缩小范围"));
+                break;
+            }
+            count += 1;
+            let name = alias.clone();
+            list = list.child(
+                div()
+                    .id(("alias", i))
+                    .cursor_pointer()
+                    .rounded_md()
+                    .px_2()
+                    .py_1()
+                    .flex()
+                    .justify_between()
+                    .hover(|d| d.bg(rgb(0x243b45)))
+                    .child(div().truncate().child(name.clone()))
+                    .child(div().flex_none().text_color(rgb(0x7cdec8)).child("连接 ↗"))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.ime.clear();
+                        s.entry = Some(name.clone());
+                        s.submit_entry();
+                        cx.notify()
+                    })),
+            );
+        }
+        section = section.child(small(format!("~/.ssh/config  ·  {} 台主机", h.names.len())));
+        if !h.warning.is_empty() {
+            section = section.child(small(h.warning.clone()))
+        }
+        if count == 0 && h.warning.is_empty() {
+            section = section.child(small("没有匹配的 Host，可直接输入地址连接"))
+        }
+        section.child(list)
+    }
     fn sidebar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let host = self.panes[self.active].host.clone();
         let ended = self.panes[self.active].ended;
@@ -607,38 +746,64 @@ impl Render for Desk {
             .flex_none()
             .bg(rgb(0x161d28))
             .child(div().text_color(rgb(0x65e5c2)).child("FLUX  /  TERM  "));
+        let mut tabs = div()
+            .id("tabs")
+            .flex()
+            .gap_2()
+            .min_w_0()
+            .flex_1()
+            .overflow_x_scroll()
+            .track_scroll(&self.tabs);
         for (i, p) in self.panes.iter().enumerate() {
-            bar = bar.child(
+            let label = p.target.as_ref().map(|t| t.1.as_str()).unwrap_or(&p.host);
+            tabs = tabs.child(
                 div()
-                    .id(("tab", i))
-                    .cursor_pointer()
-                    .px_3()
-                    .py_1()
+                    .flex()
+                    .items_center()
+                    .flex_none()
                     .rounded_md()
                     .bg(rgb(if i == self.active { 0x274343 } else { 0x202936 }))
-                    .child(format!(
-                        "{}  {}{}",
-                        i + 1,
-                        p.target.as_ref().map(|t| t.1.as_str()).unwrap_or(&p.host),
-                        if p.ended { " ×" } else { "" }
-                    ))
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.select(i);
-                        cx.notify()
-                    })),
+                    .child(
+                        div()
+                            .id(("tab", i))
+                            .cursor_pointer()
+                            .pl_3()
+                            .pr_2()
+                            .py_1()
+                            .max_w(px(190.))
+                            .truncate()
+                            .child(format!(
+                                "{}  {}{}",
+                                i + 1,
+                                label,
+                                if p.ended { " · 已结束" } else { "" }
+                            ))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.select(i);
+                                cx.notify()
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id(("close", i))
+                            .cursor_pointer()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .text_size(px(16.))
+                            .hover(|d| d.bg(rgb(0x774149)).text_color(rgb(0xffffff)))
+                            .child("×")
+                            .on_click(cx.listener(move |s, _, _, cx| s.close_tab(i, cx))),
+                    ),
             );
         }
+        bar = bar.child(tabs);
         bar = bar.child(
             div()
                 .id("new")
                 .cursor_pointer()
                 .child("＋ SSH")
-                .on_click(cx.listener(|s, _, _, cx| {
-                    s.ime.clear();
-                    s.error.clear();
-                    s.entry = Some(String::new());
-                    cx.notify()
-                })),
+                .on_click(cx.listener(|s, _, _, cx| s.open_ssh(cx))),
         );
         bar = bar
             .child(
@@ -813,7 +978,25 @@ impl Render for Desk {
                                 .p(px(18.))
                                 .rounded_lg()
                                 .bg(rgb(0x15212c))
-                                .child(div().text_color(rgb(0x7cdec8)).child("新建 SSH 连接"))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .justify_between()
+                                        .text_color(rgb(0x7cdec8))
+                                        .child("新建 SSH 连接")
+                                        .child(
+                                            div()
+                                                .id("dismiss-ssh")
+                                                .px_2()
+                                                .cursor_pointer()
+                                                .text_size(px(17.))
+                                                .hover(|d| d.text_color(rgb(0xffffff)))
+                                                .child("×")
+                                                .on_click(
+                                                    cx.listener(|s, _, _, cx| s.close_dialog(cx)),
+                                                ),
+                                        ),
+                                )
                                 .child(
                                     div()
                                         .mt(px(14.))
@@ -823,7 +1006,7 @@ impl Render for Desk {
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .child(if s.is_empty() {
-                                            "▎用户名@主机:端口 或 SSH 别名".to_string()
+                                            "▎搜索 SSH 别名或输入 user@host:端口".to_string()
                                         } else {
                                             format!("{s}▎")
                                         }),
@@ -843,6 +1026,7 @@ impl Render for Desk {
                                             self.error.clone()
                                         }),
                                 )
+                                .child(self.host_list(height, cx))
                                 .child(
                                     div()
                                         .flex()
@@ -973,6 +1157,9 @@ fn main() {
                         hidden: false,
                         visible: false,
                         details: false,
+                        hosts: None,
+                        scan: 0,
+                        tabs: ScrollHandle::new(),
                         entry: None,
                         error: String::new(),
                     }
