@@ -1462,13 +1462,14 @@ dependencies = [
 
 [[package]]
 name = "fluxterm"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
  "gpui",
  "libc",
  "portable-pty",
+ "tempfile",
  "tokio",
 ]
 

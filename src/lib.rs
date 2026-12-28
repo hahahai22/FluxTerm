@@ -1,3 +1,15 @@
+pub mod ssh;
+use alacritty_terminal::{
+    index::{Column, Line, Point},
+    sync::FairMutex,
+    term::TermDamage,
+};
+use ssh::{Endpoint, Link};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
+pub type Glyph = (char, Color, Color, bool, bool);
 pub mod monitor;
 use alacritty_terminal::{
     Term,
@@ -11,15 +23,12 @@ use monitor::{Wake, valid_container};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::{
     io::{Read, Write},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::mpsc::{self, Sender},
     thread,
 };
 
 pub fn valid_host(s: &str) -> bool {
-    !s.is_empty()
-        && !s.starts_with('-')
-        && s.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"._-@:".contains(&c))
+    Endpoint::parse(s).is_ok()
 }
 #[derive(Clone, Copy, PartialEq)]
 struct Size(usize, usize);
@@ -53,15 +62,16 @@ impl EventListener for Replies {
     }
 }
 pub struct Session {
-    term: Term<Replies>,
-    parser: Processor,
+    term: Arc<FairMutex<Term<Replies>>>,
+    dirty: Arc<AtomicU8>,
+    force: bool,
+    pub link: Option<Link>,
     master: Box<dyn MasterPty + Send>,
-    rx: Receiver<Vec<u8>>,
+
     tx: Sender<Vec<u8>>,
     dims: Size,
     pub host: String,
     pub target: Option<(String, String)>,
-    wake: Wake,
     killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
     pub ended: bool,
 }
@@ -70,7 +80,23 @@ impl Session {
         Self::connect(host, None, wake)
     }
     pub fn connect(host: &str, target: Option<(String, String)>, wake: Wake) -> Result<Self> {
-        ensure!(valid_host(host), "Invalid SSH destination");
+        Self::connect_shared(host, target, wake, None)
+    }
+    pub fn connect_shared(
+        host: &str,
+        target: Option<(String, String)>,
+        wake: Wake,
+        shared: Option<Link>,
+    ) -> Result<Self> {
+        let dest = Endpoint::parse(host)?;
+        let link = if host == "local" {
+            None
+        } else {
+            Some(match shared {
+                Some(l) => l,
+                None => Link::new()?,
+            })
+        };
         if let Some((engine, name)) = &target {
             ensure!(valid_container(engine, name), "Invalid container")
         }
@@ -95,9 +121,15 @@ impl Session {
                 "-o",
                 "ServerAliveInterval=15",
                 "-o",
-                "ConnectTimeout=10",
-                host,
+                "ConnectTimeout=12",
+                "-o",
+                "ControlMaster=auto",
+                "-o",
+                "ControlPersist=10s",
+                "-S",
             ]);
+            c.arg(link.as_ref().unwrap().socket());
+            c.args(dest.args());
             if let Some((engine, name)) = &target {
                 c.args([engine.as_str(), "exec", "-it", name.as_str(), "sh"]);
             }
@@ -105,16 +137,20 @@ impl Session {
         };
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        if std::env::var_os("LANG").is_none() {
+            cmd.env("LANG", "en_US.UTF-8");
+        }
         if let Some(home) = std::env::var_os("HOME") {
             cmd.cwd(home);
         }
-        Self::spawn(host, cmd, wake, target)
+        Self::spawn(host, cmd, wake, target, link)
     }
     fn spawn(
         host: &str,
         cmd: CommandBuilder,
         wake: Wake,
         target: Option<(String, String)>,
+        link: Option<Link>,
     ) -> Result<Self> {
         let dims = Size(96, 30);
         let pair = native_pty_system().openpty(dims.pty())?;
@@ -126,20 +162,32 @@ impl Session {
         thread::spawn(move || {
             let _ = child.wait();
         });
-        let (out, rx) = mpsc::sync_channel(64);
-        let signal = wake.clone();
-        thread::spawn(move || {
-            let mut buf = [0; 16384];
-            while let Ok(n) = reader.read(&mut buf) {
-                if n == 0 || out.send(buf[..n].to_vec()).is_err() {
-                    break;
-                }
-                let _ = signal.try_send(());
-            }
-            drop(out);
-            let _ = signal.try_send(());
-        });
         let (tx, input) = mpsc::channel::<Vec<u8>>();
+        let term = Arc::new(FairMutex::new(Term::new(
+            Config::default(),
+            &dims,
+            Replies(tx.clone()),
+        )));
+        let dirty = Arc::new(AtomicU8::new(0));
+        let (terminal, state) = (term.clone(), dirty.clone());
+        thread::spawn(move || {
+            let mut parser: Processor = Processor::new();
+            let mut buf = [0; 8192];
+            loop {
+                let n = match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
+                parser.advance(&mut *terminal.lock(), &buf[..n]);
+                if state.swap(1, Ordering::AcqRel) == 0 {
+                    let _ = wake.try_send(());
+                }
+            }
+            state.store(2, Ordering::Release);
+            let _ = wake.try_send(());
+        });
         thread::spawn(move || {
             for bytes in input {
                 if writer
@@ -152,15 +200,16 @@ impl Session {
             }
         });
         Ok(Self {
-            term: Term::new(Config::default(), &dims, Replies(tx.clone())),
-            parser: Processor::new(),
+            term,
+            dirty,
+            force: true,
+            link,
             master: pair.master,
-            rx,
+
             tx,
             dims,
             host: host.into(),
             target,
-            wake,
             killer,
             ended: false,
         })
@@ -168,55 +217,52 @@ impl Session {
     pub fn resize(&mut self, w: usize, h: usize) {
         let next = Size(w.clamp(4, 500), h.clamp(2, 200));
         if self.dims != next && self.master.resize(next.pty()).is_ok() {
-            self.term.resize(next);
+            self.term.lock().resize(next);
+            self.force = true;
             self.dims = next;
         }
     }
     pub fn poll(&mut self) -> bool {
-        if self.ended {
-            return false;
-        }
-        for i in 0..16 {
-            match self.rx.try_recv() {
-                Ok(b) => self.parser.advance(&mut self.term, &b),
-                Err(mpsc::TryRecvError::Empty) => return i > 0,
-                Err(_) => {
-                    self.ended = true;
-                    return true;
-                }
-            }
-        }
-        let _ = self.wake.try_send(());
-        true
+        let changed = self.dirty.swap(0, Ordering::AcqRel);
+        self.ended |= changed == 2;
+        changed != 0
     }
     pub fn send(&mut self, s: &str) {
-        self.term.selection = None;
-        self.term.scroll_display(Scroll::Bottom);
+        {
+            let mut term = self.term.lock();
+            if term.selection.take().is_some() || term.grid().display_offset() != 0 {
+                self.force = true;
+                term.scroll_display(Scroll::Bottom);
+            }
+        }
         let _ = self.tx.send(s.as_bytes().to_vec());
     }
     pub fn paste(&mut self, s: &str) {
         let s = s.replace('\x1b', "");
-        if self.term.mode().contains(TermMode::BRACKETED_PASTE) {
+        if self.term.lock().mode().contains(TermMode::BRACKETED_PASTE) {
             self.send(&format!("\x1b[200~{s}\x1b[201~"))
         } else {
             self.send(&s.replace('\n', "\r"))
         }
     }
     pub fn scroll(&mut self, delta: i32) {
-        self.term.scroll_display(Scroll::Delta(delta))
+        self.force = true;
+        self.term.lock().scroll_display(Scroll::Delta(delta))
     }
     pub fn app_cursor(&self) -> bool {
-        self.term.mode().contains(TermMode::APP_CURSOR)
+        self.term.lock().mode().contains(TermMode::APP_CURSOR)
     }
     pub fn select_at(&mut self, x: f32, y: f32, begin: bool) {
         use alacritty_terminal::{
             index::{Column, Line, Point, Side},
             selection::{Selection, SelectionType},
         };
+        self.force = true;
+        let mut term = self.term.lock();
         let col = (x.max(0.) as usize).min(self.dims.0 - 1);
         let row = (y.max(0.) as usize).min(self.dims.1 - 1);
         let pt = Point::new(
-            Line(row as i32 - self.term.grid().display_offset() as i32),
+            Line(row as i32 - term.grid().display_offset() as i32),
             Column(col),
         );
         let side = if x.fract() < 0.5 {
@@ -225,35 +271,90 @@ impl Session {
             Side::Right
         };
         if begin {
-            self.term.selection = Some(Selection::new(SelectionType::Simple, pt, side))
-        } else if let Some(s) = self.term.selection.as_mut() {
+            term.selection = Some(Selection::new(SelectionType::Simple, pt, side))
+        } else if let Some(s) = term.selection.as_mut() {
             s.update(pt, side)
         }
     }
     pub fn selected(&self) -> Option<String> {
-        self.term.selection_to_string()
+        self.term.lock().selection_to_string()
     }
-    pub fn lines(&self) -> Vec<Vec<(char, Color, Color, bool, bool)>> {
-        let content = self.term.renderable_content();
-        let mut rows = vec![vec![]; self.dims.1];
-        for p in content.display_iter {
-            let y = (p.point.line.0 + content.display_offset as i32) as usize;
-            if y < rows.len() && !p.flags.contains(Flags::WIDE_CHAR_SPACER) {
+    pub fn cursor(&self) -> (usize, usize) {
+        let t = self.term.lock();
+        let pt = t.grid().cursor.point;
+        (
+            pt.column.0,
+            (pt.line.0 as usize + t.grid().display_offset()).min(self.dims.1 - 1),
+        )
+    }
+    pub fn height(&self) -> usize {
+        self.dims.1
+    }
+    pub fn changed_rows(&mut self, all: bool) -> Vec<(usize, Vec<Glyph>)> {
+        let mut term = self.term.lock();
+        let indices: Vec<_> = if all || self.force {
+            (0..self.dims.1).collect()
+        } else {
+            match term.damage() {
+                TermDamage::Full => (0..self.dims.1).collect(),
+                TermDamage::Partial(it) => {
+                    it.map(|d| d.line).filter(|y| *y < self.dims.1).collect()
+                }
+            }
+        };
+        self.force = false;
+        term.reset_damage();
+        let content = term.renderable_content();
+        let mut out = Vec::with_capacity(indices.len());
+        for y in indices {
+            let mut row = Vec::with_capacity(self.dims.0);
+            let line = Line(y as i32 - content.display_offset as i32);
+            for x in 0..self.dims.0 {
+                let pt = Point::new(line, Column(x));
+                let cell = &term.grid()[pt];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
                 let cursor =
-                    content.cursor.point == p.point && content.mode.contains(TermMode::SHOW_CURSOR);
-                let bg = if content.selection.is_some_and(|s| s.contains(p.point)) {
+                    content.cursor.point == pt && content.mode.contains(TermMode::SHOW_CURSOR);
+                let bg = if content.selection.is_some_and(|s| s.contains(pt)) {
                     Color::Spec(alacritty_terminal::vte::ansi::Rgb {
                         r: 44,
                         g: 73,
                         b: 103,
                     })
                 } else {
-                    p.bg
+                    cell.bg
                 };
-                rows[y].push((p.c, p.fg, bg, cursor, p.flags.contains(Flags::INVERSE)));
+                let inverse = cell.flags.contains(Flags::INVERSE);
+                row.push((cell.c, cell.fg, bg, cursor, inverse));
+                if let Some(extra) = cell.zerowidth() {
+                    for ch in extra {
+                        row.push((*ch, cell.fg, bg, false, inverse))
+                    }
+                }
             }
+            while matches!(
+                row.last(),
+                Some((
+                    ' ',
+                    _,
+                    Color::Named(alacritty_terminal::vte::ansi::NamedColor::Background),
+                    false,
+                    false
+                ))
+            ) {
+                row.pop();
+            }
+            out.push((y, row))
         }
-        rows
+        out
+    }
+    pub fn lines(&mut self) -> Vec<Vec<Glyph>> {
+        self.changed_rows(true)
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect()
     }
 }
 impl Drop for Session {
@@ -280,7 +381,8 @@ mod tests {
             "-c",
             "read x; stty size; printf '\\033[32mresult=%s\\033[0m' \"$x\"",
         ]);
-        let mut s = Session::spawn("test", cmd, tokio::sync::mpsc::channel(1).0, None).unwrap();
+        let mut s =
+            Session::spawn("test", cmd, tokio::sync::mpsc::channel(1).0, None, None).unwrap();
         s.resize(80, 20);
         s.send("42\r");
         for _ in 0..100 {
@@ -308,5 +410,36 @@ mod tests {
             text.contains("20 80") && text.contains("result=42") && s.ended,
             "{text}"
         );
+    }
+}
+
+#[cfg(test)]
+mod performance {
+    use super::*;
+    #[test]
+    fn burst_and_incremental_damage() {
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "awk 'BEGIN {for(i=0;i<20000;i++)print i,\"GPU logs\"}'; printf '中文完成'",
+        ]);
+        let (wake, _) = tokio::sync::mpsc::channel(1);
+        let mut pane = Session::spawn("burst", cmd, wake, None, None).unwrap();
+        let start = std::time::Instant::now();
+        while !pane.ended && start.elapsed().as_secs() < 12 {
+            pane.poll();
+            thread::sleep(std::time::Duration::from_millis(5))
+        }
+        assert!(pane.ended);
+        let text: String = pane.lines().iter().flatten().map(|c| c.0).collect();
+        assert!(text.contains("中文完成"));
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut *pane.term.lock(), b"x");
+        let n = pane.changed_rows(false).len();
+        assert!((1..=2).contains(&n), "dirty rows: {n}");
+        eprintln!(
+            "20000 lines + UTF8: {:?}, extra character redraws {n} row(s)",
+            start.elapsed()
+        )
     }
 }

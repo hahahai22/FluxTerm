@@ -9,10 +9,11 @@ export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
 test -d "$SDKROOT"
 for tool in cargo rustup lipo codesign hdiutil; do command -v "$tool" >/dev/null || { echo "未找到 $tool";exit 1; };done
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
-cargo test --locked --no-default-features --lib
+cargo test --locked --no-default-features --lib -- --nocapture
 for arch in aarch64 x86_64;do
  cargo build --locked --release --target "$arch-apple-darwin" --bin fluxterm
 done
+cargo test --locked --release --target "$(uname -m | sed s/arm64/aarch64/)-apple-darwin" --bin fluxterm
 mkdir -p dist
 stage=$(mktemp -d "$PWD/dist/macos.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
@@ -30,7 +31,7 @@ plutil -lint "$app/Contents/Info.plist"
 codesign --force --sign - "$app"
 codesign --verify --strict --verbose "$app"
 ln -s /Applications "$stage/Applications"
-out="$PWD/dist/FluxTerm-0.5.dmg"
+out="$PWD/dist/FluxTerm-0.6.dmg"
 hdiutil create -ov -volname FluxTerm -srcfolder "$stage" -format UDZO -fs HFS+ "$out"
 hdiutil verify "$out"
 shasum -a 256 "$out"

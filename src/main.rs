@@ -1,7 +1,8 @@
+mod ime;
 use alacritty_terminal::vte::ansi::Color;
 use alacritty_terminal::vte::ansi::NamedColor;
+use fluxterm::Session;
 use fluxterm::monitor::{Feed, Snapshot, Wake};
-use fluxterm::{Session, valid_host};
 use gpui::{prelude::*, *};
 use std::time::Duration;
 fn ink(color: Color) -> u32 {
@@ -24,7 +25,8 @@ fn ink(color: Color) -> u32 {
         _ => 0xd8dfeb,
     }
 }
-fn row(cells: Vec<(char, Color, Color, bool, bool)>) -> StyledText {
+type CachedRow = (SharedString, Vec<TextRun>);
+fn row(cells: Vec<fluxterm::Glyph>) -> CachedRow {
     let mut text = String::new();
     let mut runs: Vec<TextRun> = vec![];
     for (ch, c, bg, cursor, inverse) in cells {
@@ -60,10 +62,14 @@ fn row(cells: Vec<(char, Color, Color, bool, bool)>) -> StyledText {
             })
         }
     }
-    StyledText::new(text).with_runs(runs)
+    (text.into(), runs)
 }
 struct Desk {
     panes: Vec<Session>,
+    rows: Vec<Vec<CachedRow>>,
+    ime: ime::Composition,
+    anchor: (f32, f32),
+    wheel: f32,
     active: usize,
     peer: Option<usize>,
     focus: FocusHandle,
@@ -79,8 +85,36 @@ struct Desk {
     error: String,
 }
 impl Desk {
+    fn retry(&mut self) {
+        let i = self.active;
+        if self.panes[i].ended {
+            let p = &self.panes[i];
+            match Session::connect(&p.host, p.target.clone(), self.wake.clone()) {
+                Ok(p) => {
+                    self.panes[i] = p;
+                    self.rows[i].clear();
+                    self.stats = None;
+                    self.error.clear()
+                }
+                Err(e) => {
+                    self.error = e.to_string();
+                    return;
+                }
+            }
+        }
+        self.paused = false;
+        self.refresh(i)
+    }
     fn select(&mut self, i: usize) {
-        if self.panes[i].host != self.panes[self.active].host {
+        if self.active != i {
+            self.ime.clear();
+            self.entry = None;
+            self.error.clear();
+            self.wheel = 0.;
+        }
+        if self.panes[i].host != self.panes[self.active].host
+            || (i != self.active && self.panes[i].host != "local")
+        {
             self.stats = None;
             self.refresh(i)
         }
@@ -91,9 +125,10 @@ impl Desk {
     }
     fn refresh(&mut self, i: usize) {
         self.feed = None;
-        if self.visible && !self.paused && !self.hidden {
+        if self.visible && !self.paused && !self.hidden && !self.panes[i].ended {
             self.feed = Some(Feed::start(
                 self.panes[i].host.clone(),
+                self.panes[i].link.clone(),
                 self.wake.clone(),
                 &self.rt,
             ));
@@ -103,10 +138,18 @@ impl Desk {
         self.launch(h, None, split)
     }
     fn launch(&mut self, h: &str, target: Option<(String, String)>, split: bool) {
-        match Session::connect(h, target, self.wake.clone()) {
+        let shared = self
+            .panes
+            .iter()
+            .find(|p| {
+                !p.ended && p.host == h && p.link.as_ref().is_some_and(|l| l.socket().exists())
+            })
+            .and_then(|p| p.link.clone());
+        match Session::connect_shared(h, target, self.wake.clone(), shared) {
             Ok(p) => {
                 self.peer = split.then_some(self.active);
                 self.panes.push(p);
+                self.rows.push(Vec::new());
                 self.select(self.panes.len() - 1);
 
                 self.error.clear();
@@ -119,7 +162,34 @@ impl Desk {
         let k = &e.keystroke;
         let key = k.key.as_str();
         let m = k.modifiers;
-        cx.notify();
+        // Printable text must reach the macOS input context once, including Space.
+        if !m.platform
+            && !m.control
+            && (!self.ime.text.is_empty()
+                || (k.key_char.is_some()
+                    && !matches!(
+                        key,
+                        "enter"
+                            | "tab"
+                            | "backspace"
+                            | "escape"
+                            | "delete"
+                            | "up"
+                            | "down"
+                            | "left"
+                            | "right"
+                            | "pageup"
+                            | "pagedown"
+                            | "home"
+                            | "end"
+                    )))
+        {
+            return;
+        }
+        cx.stop_propagation();
+        if m.platform || m.shift || self.entry.is_some() {
+            cx.notify()
+        }
         if let Some(mut s) = self.entry.take() {
             if m.platform && key == "v" {
                 if let Some(v) = cx.read_from_clipboard().and_then(|x| x.text()) {
@@ -134,11 +204,12 @@ impl Desk {
                     return;
                 }
                 "enter" => {
-                    if valid_host(&s) {
-                        self.add(&s, false);
+                    if let Err(e) = fluxterm::ssh::Endpoint::parse(&s) {
+                        self.error = e.to_string()
+                    } else {
+                        self.add(s.trim(), false);
                         return;
                     }
-                    self.error = "Invalid host".into()
                 }
                 "backspace" => {
                     s.pop();
@@ -164,7 +235,10 @@ impl Desk {
                     self.paused = !self.paused;
                     self.refresh(i)
                 }
-                "t" => self.entry = Some(String::new()),
+                "t" => {
+                    self.ime.clear();
+                    self.entry = Some(String::new())
+                }
                 "d" => {
                     let h = self.panes[i].host.clone();
                     self.add(&h, true)
@@ -176,20 +250,12 @@ impl Desk {
                         Some(if i == 0 { 1 } else { i - 1 })
                     }
                 }
-                "r" => {
-                    if self.panes[i].ended {
-                        let h = self.panes[i].host.clone();
-                        match Session::connect(&h, self.panes[i].target.clone(), self.wake.clone())
-                        {
-                            Ok(p) => self.panes[i] = p,
-                            Err(e) => self.error = e.to_string(),
-                        }
-                    }
-                    self.refresh(i)
-                }
+                "r" => self.retry(),
                 "w" if self.panes.len() > 1 => {
                     self.peer = None;
                     self.panes.remove(i);
+                    self.rows.remove(i);
+                    self.ime.clear();
                     self.active = i.min(self.panes.len() - 1);
                     self.stats = None;
                     self.refresh(self.active)
@@ -213,6 +279,11 @@ impl Desk {
                     }
                 }
             }
+            return;
+        }
+        if self.panes[i].ended && key == "enter" {
+            self.retry();
+            cx.notify();
             return;
         }
         let p = &mut self.panes[i];
@@ -255,27 +326,41 @@ impl Desk {
         }
     }
 }
+fn small(s: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(11.))
+        .text_color(rgb(0x96a8be))
+        .child(s.into())
+}
 fn headline(title: String, sub: String) -> Div {
     div()
         .flex()
+        .items_center()
         .justify_between()
-        .mt_4()
-        .mb_2()
-        .text_color(rgb(0xe4ecf7))
+        .mt(px(22.))
+        .mb(px(8.))
+        .text_size(px(14.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(0xe5ebf4))
         .child(title)
-        .child(div().text_color(rgb(0x9bacbe)).child(sub))
+        .child(small(sub).font_weight(FontWeight::NORMAL))
 }
 fn cells(values: &[String; 5], head: bool) -> Div {
-    let mut row = div().flex().py_1().border_b_1().border_color(rgb(0x24303e));
+    let mut row = div()
+        .flex()
+        .items_center()
+        .h(px(32.))
+        .border_b_1()
+        .border_color(rgb(0x25303c));
     for (i, text) in values.iter().enumerate() {
         let color = if head {
             0x92a5bb
         } else {
-            [0x91a6bc, 0x68dfc1, 0xafcaff, 0xdeE7f4, 0xdeE7f4][i]
+            [0x91a6bc, 0x68dfc1, 0xafcaff, 0xdee7f4, 0xdee7f4][i]
         };
         row = row.child(
             div()
-                .w(px([42., 57., 57., 72., 58.][i]))
+                .w(px([54., 72., 57., 72., 63.][i]))
                 .when(i != 0, |d| d.text_right())
                 .text_color(rgb(color))
                 .child(text.clone()),
@@ -283,84 +368,142 @@ fn cells(values: &[String; 5], head: bool) -> Div {
     }
     row
 }
+fn measure(label: &str, description: &str, metric: &str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .h(px(34.))
+        .border_b_1()
+        .border_color(rgb(0x25303c))
+        .child(div().w(px(50.)).child(label.to_owned()))
+        .child(small(description.to_owned()).flex_1().text_right())
+        .child(
+            div()
+                .w(px(66.))
+                .text_right()
+                .text_size(px(14.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(0x68dfc1))
+                .child(metric.to_owned()),
+        )
+}
 impl Desk {
     fn sidebar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let host = self.panes[self.active].host.clone();
-        let mut side =
-            div()
-                .id("stats")
-                .w(px(width))
-                .flex_none()
-                .overflow_y_scroll()
-                .p_4()
-                .bg(rgb(0x111822))
-                .text_size(px(12.))
-                .line_height(px(20.))
-                .child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .border_b_1()
-                        .border_color(rgb(0x283441))
-                        .pb_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_color(rgb(0x73dfc2))
-                                .child(host.clone()),
-                        )
-                        .child(
-                            div()
-                                .id("pause")
-                                .cursor_pointer()
-                                .px_2()
-                                .child(if self.paused { "恢复" } else { "暂停" })
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    s.paused = !s.paused;
-                                    s.refresh(s.active);
-                                    cx.notify()
-                                })),
-                        )
-                        .child(div().id("retry").cursor_pointer().child("刷新").on_click(
-                            cx.listener(|s, _, _, cx| {
-                                s.paused = false;
+        let ended = self.panes[self.active].ended;
+        let label = if ended {
+            "会话结束"
+        } else if self.paused || !self.visible {
+            "已暂停"
+        } else if self.stats.is_none() && host != "local" {
+            "等待登录"
+        } else if self.stats.as_ref().is_some_and(|s| !s.error.is_empty()) {
+            "重试中"
+        } else {
+            "10 s"
+        };
+        let mut side = div()
+            .id("stats")
+            .w(px(width))
+            .flex_none()
+            .overflow_y_scroll()
+            .px(px(15.))
+            .pb_4()
+            .bg(rgb(0x111922))
+            .text_size(px(12.))
+            .line_height(px(20.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(52.))
+                    .border_b_1()
+                    .border_color(rgb(0x283441))
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0x73dfc2))
+                            .child(host.clone()),
+                    )
+                    .child(small(label))
+                    .child(
+                        div()
+                            .id("pause")
+                            .cursor_pointer()
+                            .px_3()
+                            .text_color(rgb(0x9aacc1))
+                            .child(if self.paused { "▶" } else { "Ⅱ" })
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.paused = !s.paused;
                                 s.refresh(s.active);
                                 cx.notify()
-                            }),
-                        )),
-                );
-        if !self.visible || self.paused {
-            side = side.child("采集已暂停")
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("retry")
+                            .cursor_pointer()
+                            .text_size(px(16.))
+                            .text_color(rgb(0x9aacc1))
+                            .child("↻")
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.retry();
+                                cx.notify()
+                            })),
+                    ),
+            );
+        if ended {
+            return side.child("会话已结束 · 点击 ↻ 重连");
         }
         let Some(a) = &self.stats else {
-            return side.when(self.visible && !self.paused, |d| d.child("正在采集…"));
+            return side.child(
+                small(if self.paused || !self.visible {
+                    "监控已暂停"
+                } else if host == "local" {
+                    "正在采集…"
+                } else {
+                    "请在终端完成登录和主机指纹确认。"
+                })
+                .mt_3(),
+            );
         };
         if !a.error.is_empty() {
             return side
-                .child(a.error.clone())
-                .child("请确认 SSH 免交互登录后重试");
+                .child(small(a.error.clone()).mt_3())
+                .child("请检查远端 sh 和 SSH 通道，点击 ↻ 重试");
         }
-        side = side.child(headline(format!("GPU · {}", a.gpus.len()), a.total.clone()));
+        side = side.child(headline(format!("GPU · {}", a.gpus.len()), a.power.clone()));
         if !a.gpus.is_empty() {
-            side = side.child(cells(
+            side = side.child(small(a.model.clone())).child(cells(
                 &["卡号", "利用率", "显存", "功耗", "温度"].map(String::from),
                 true,
             ));
             for g in &a.gpus {
                 side = side.child(cells(g, false))
             }
+            side = side.child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .mt_2()
+                    .child(small("显存合计"))
+                    .child(small(a.total.clone())),
+            );
         } else {
-            side = side.child("未读到 GPU 指标")
+            side = side.child(small("未读到 GPU 指标"))
         }
         side = side
-            .child(headline("主机".into(), String::new()))
-            .child(format!("CPU  {}", a.cpu))
-            .child(format!("内存  {}", a.ram))
+            .child(headline("主机".into(), a.cores.clone()))
+            .child(measure("CPU", &a.load, &a.cpu))
+            .child(measure("内存", &a.capacity, &a.ram))
             .child(headline(
-                format!("运行中容器 · {}", a.containers.len()),
-                String::new(),
+                format!("容器 · {}", a.containers.len()),
+                a.engines.join(" / "),
             ));
         for (i, c) in a.containers.iter().enumerate() {
             let target = (c.engine.clone(), c.name.clone());
@@ -376,6 +519,7 @@ impl Desk {
                                 .flex_1()
                                 .overflow_hidden()
                                 .whitespace_nowrap()
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .child(c.name.clone()),
                         )
                         .child(
@@ -390,7 +534,17 @@ impl Desk {
                                 })),
                         ),
                 )
-                .child(div().text_color(rgb(0x95a7bd)).child(c.usage.clone()));
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .pb_2()
+                        .border_b_1()
+                        .border_color(rgb(0x25303c))
+                        .child(small(c.usage.clone()))
+                        .child(small(c.mem.clone()))
+                        .child(small(c.percent.clone())),
+                );
         }
         side = side.child(
             div()
@@ -416,7 +570,6 @@ impl Desk {
         side
     }
 }
-
 impl Render for Desk {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let vs = w.viewport_size();
@@ -428,7 +581,7 @@ impl Render for Desk {
             self.refresh(self.active)
         }
         let side = if width > 780. && !self.hidden {
-            318.
+            348.
         } else {
             0.
         };
@@ -474,6 +627,7 @@ impl Render for Desk {
                 .cursor_pointer()
                 .child("＋ SSH")
                 .on_click(cx.listener(|s, _, _, cx| {
+                    s.ime.clear();
                     s.entry = Some(String::new());
                     cx.notify()
                 })),
@@ -548,20 +702,47 @@ impl Render for Desk {
                 }))
                 .on_scroll_wheel(cx.listener(move |s, e: &ScrollWheelEvent, _, cx| {
                     let dy = f32::from(e.delta.pixel_delta(px(19.)).y);
-                    s.panes[i].scroll(dy.signum() as i32 * 3);
-                    cx.notify()
+                    s.wheel += dy / 19.;
+                    let lines = s.wheel.trunc() as i32;
+                    if lines != 0 {
+                        s.wheel -= lines as f32;
+                        s.panes[i].scroll(lines);
+                        cx.notify()
+                    }
                 }));
-            for line in p.lines() {
-                panel = panel.child(div().h(px(19.)).whitespace_nowrap().child(row(line)))
+            let cache = &mut self.rows[i];
+            let reset = cache.len() != p.height();
+            if reset {
+                cache.resize_with(p.height(), || ("".into(), Vec::new()))
+            }
+            for (y, cells) in p.changed_rows(reset) {
+                cache[y] = row(cells)
+            }
+            for (text, runs) in cache.iter() {
+                let line = div().h(px(19.)).flex_none().whitespace_nowrap();
+                panel = panel.child(if text.is_empty() {
+                    line
+                } else {
+                    line.child(StyledText::new(text.clone()).with_runs(runs.clone()))
+                })
+            }
+            if self.active == i {
+                let (x, y) = p.cursor();
+                self.anchor = (left + x as f32 * 7.84, 58. + y as f32 * 19.);
             }
             body = body.child(panel);
         }
         if side > 0. {
             body = body.child(self.sidebar(side, cx))
         }
+        if let Some(s) = &self.entry {
+            self.anchor = (80. + s.len() as f32 * 7.84, height - 26.)
+        }
+        let entity = cx.entity();
+        let focus = self.focus.clone();
         let status = if let Some(s) = &self.entry {
             format!(
-                "SSH  ›  {s}▎    Enter connect   Esc cancel    {}",
+                "SSH  ›  {s}▎    user@host:端口 / 别名   回车连接   Esc 取消    {}",
                 self.error
             )
         } else if !self.error.is_empty() {
@@ -580,6 +761,7 @@ impl Render for Desk {
             .line_height(px(19.))
             .bg(rgb(0x0b1018))
             .text_color(rgb(0xc7d3df))
+            .relative()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .child(bar)
@@ -592,6 +774,28 @@ impl Render for Desk {
                     .py_2()
                     .child(status),
             )
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, cx| {
+                        window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx)
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .when(!self.ime.text.is_empty(), |root| {
+                root.child(
+                    div()
+                        .absolute()
+                        .left(px(self.anchor.0.min((width - 180.).max(0.))))
+                        .top(px(self.anchor.1))
+                        .bg(rgb(0x284353))
+                        .text_color(rgb(0x8cf8d5))
+                        .px_1()
+                        .child(self.ime.text.clone()),
+                )
+            })
     }
 }
 fn main() {
@@ -625,8 +829,15 @@ fn main() {
                             if weak
                                 .update(cx, |s, cx| {
                                     let mut dirty = false;
-                                    for p in &mut s.panes {
-                                        dirty |= p.poll()
+                                    for (i, p) in s.panes.iter_mut().enumerate() {
+                                        if p.poll()
+                                            && (i == s.active || Some(i) == s.peer || p.ended)
+                                        {
+                                            dirty = true
+                                        }
+                                    }
+                                    if s.panes[s.active].ended {
+                                        s.feed = None
                                     }
                                     if let Some(info) =
                                         s.feed.as_mut().and_then(|f| f.rx.try_recv().ok())
@@ -643,12 +854,16 @@ fn main() {
                             {
                                 break;
                             }
-                            Timer::after(Duration::from_millis(12)).await;
+                            Timer::after(Duration::from_millis(8)).await;
                         }
                     })
                     .detach();
                     Desk {
                         panes: vec![pane],
+                        rows: vec![Vec::new()],
+                        ime: Default::default(),
+                        anchor: (10., 58.),
+                        wheel: 0.,
                         active: 0,
                         peer: None,
                         focus,

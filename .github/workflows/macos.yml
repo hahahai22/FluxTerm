@@ -2,7 +2,7 @@ name: FluxTerm macOS
 on:
   workflow_dispatch:
   push:
-    branches: ['fluxterm-native-build']
+    branches: ['main']
     tags: ['v*']
 permissions:
   contents: read
@@ -20,6 +20,19 @@ jobs:
         run: bash build-mac.command
       - uses: actions/upload-artifact@v4
         with:
-          name: FluxTerm-0.5-macOS
-          path: dist/FluxTerm-0.5.dmg
+          name: FluxTerm-0.6-macOS
+          path: dist/FluxTerm-0.6.dmg
           if-no-files-found: error
+  ssh:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test SSH connection sharing and GPU/container parsing
+        run: |
+          rustup toolchain install 1.91.1 --profile minimal
+          rustup override set 1.91.1
+          if ! test -x /usr/sbin/sshd; then sudo apt-get update && sudo apt-get install -y openssh-server; fi
+          sudo mkdir -p /run/sshd
+          sh tests/smoke.sh
+          sh tests/ssh.sh

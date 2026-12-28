@@ -1,5 +1,5 @@
 //! One cancellable sampler per visible host. Keep only its latest values.
-use crate::valid_host;
+use crate::ssh::{Endpoint, Link};
 use anyhow::{Result, ensure};
 use std::{process::Stdio, time::Duration};
 use tokio::{io::AsyncWriteExt, process::Command, sync::mpsc, task::JoinHandle, time};
@@ -10,6 +10,13 @@ pub struct Snapshot {
     pub gpus: Vec<[String; 5]>,
     pub gpu_info: Vec<String>,
     pub total: String,
+    pub power: String,
+    pub model: String,
+    pub node: String,
+    pub engines: Vec<String>,
+    pub cores: String,
+    pub load: String,
+    pub capacity: String,
     pub cpu: String,
     pub ram: String,
     pub containers: Vec<Container>,
@@ -22,6 +29,8 @@ pub struct Container {
     pub name: String,
     pub status: String,
     pub usage: String,
+    pub mem: String,
+    pub percent: String,
 }
 pub fn valid_container(engine: &str, name: &str) -> bool {
     matches!(engine, "docker" | "podman")
@@ -62,13 +71,15 @@ impl Snapshot {
         for l in log.lines() {
             let parts: Vec<_> = l.split('|').map(str::trim).collect();
             match parts.as_slice() {
-                ["NODE", _] | ["ENGINE", _] => (),
+                ["NODE", v] => a.node = v.to_string(),
+                ["ENGINE", v] => a.engines.push(v.to_string()),
                 ["CPU", x] => cpu = value(number(x), "%", 1),
                 ["CORES", x] => cores = x,
                 ["LOAD", x] => load = x,
                 ["RAM", x, y] => {
                     let (n, d) = (number(x), number(y));
-                    a.ram = format!("{}   {}", value(ratio(n, d), "%", 1), memory(n, d));
+                    a.capacity = memory(n, d);
+                    a.ram = value(ratio(n, d), "%", 1);
                 }
                 ["GPU", idx, _, model, u, m, c, w, cap, temp] => {
                     let n = number(m).map(|v| v / 1024.);
@@ -76,6 +87,11 @@ impl Snapshot {
                     used = used.zip(n).map(|(x, y)| x + y);
                     total = total.zip(d).map(|(x, y)| x + y);
                     watts = watts.zip(number(w)).map(|(x, y)| x + y);
+                    if a.gpus.is_empty() {
+                        a.model = model.to_string()
+                    } else if a.model != *model {
+                        a.model = "多种型号 · 展开详情".into()
+                    }
                     a.gpus.push([
                         format!("#{idx}"),
                         value(number(u), "%", 0),
@@ -93,7 +109,9 @@ impl Snapshot {
                     engine: e.to_string(),
                     name: n.to_string(),
                     status: status.to_string(),
-                    usage: "CPU —    RAM —".into(),
+                    usage: "CPU —".into(),
+                    mem: "内存 —".into(),
+                    percent: "—".into(),
                 }),
                 ["CTR", e, n, cpu, mem, percent] => {
                     if let Some(c) = a
@@ -101,12 +119,9 @@ impl Snapshot {
                         .iter_mut()
                         .find(|c| c.engine == *e && c.name == *n)
                     {
-                        c.usage = format!(
-                            "CPU {}   RAM {}  {}",
-                            value(number(cpu), "%", 1),
-                            mem.split('/').next().unwrap_or("—").trim(),
-                            value(number(percent), "%", 0)
-                        );
+                        c.usage = format!("CPU {}", value(number(cpu), "%", 1));
+                        c.mem = format!("内存 {}", mem.split('/').next().unwrap_or("—").trim());
+                        c.percent = value(number(percent), "%", 0);
                     }
                 }
                 ["ERR", e] => a.notes.push(format!("{e} 无法访问")),
@@ -116,19 +131,28 @@ impl Snapshot {
                 _ => (),
             }
         }
-        a.cpu = format!("{cpu}   {cores} 核   负载 {load}");
+        a.cpu = cpu;
+        a.cores = format!("{cores} 逻辑核");
+        a.load = format!("负载 {load}");
         if !a.gpus.is_empty() {
-            a.total = format!("{}   {}", memory(used, total), value(watts, " W", 0))
+            a.total = memory(used, total);
+            a.power = format!("总功耗 {}", value(watts, " W", 0))
         }
         a
     }
 }
 pub async fn sample(host: &str) -> Result<Snapshot> {
-    ensure!(valid_host(host), "无效的 SSH 目标");
+    sample_via(host, None).await
+}
+pub async fn sample_via(host: &str, link: Option<&Link>) -> Result<Snapshot> {
+    let dest = Endpoint::parse(host)?;
     let mut cmd = if host == "local" {
         Command::new("/bin/sh")
     } else {
         let mut c = Command::new("ssh");
+        if let Some(l) = link {
+            c.arg("-S").arg(l.socket());
+        }
         c.args([
             "-T",
             "-o",
@@ -137,10 +161,9 @@ pub async fn sample(host: &str) -> Result<Snapshot> {
             "StrictHostKeyChecking=yes",
             "-o",
             "ConnectTimeout=6",
-            host,
-            "sh",
-            "-s",
         ]);
+        c.args(dest.args());
+        c.args(["sh", "-s"]);
         c
     };
     let mut child = cmd
@@ -161,6 +184,11 @@ pub async fn sample(host: &str) -> Result<Snapshot> {
         err.trim()
     );
     let mut a = Snapshot::parse(&String::from_utf8_lossy(&output.stdout));
+    ensure!(
+        !a.node.is_empty(),
+        "远端未返回主机信息。请确认可执行 sh -s。{}",
+        err.trim()
+    );
     if !err.is_empty() {
         a.notes.push(err.chars().take(320).collect());
     }
@@ -176,29 +204,40 @@ impl Drop for Feed {
     }
 }
 impl Feed {
-    pub fn start(host: String, wake: Wake, rt: &tokio::runtime::Handle) -> Self {
+    pub fn start(
+        host: String,
+        link: Option<Link>,
+        wake: Wake,
+        rt: &tokio::runtime::Handle,
+    ) -> Self {
         let (tx, rx) = mpsc::channel(1);
         let task = rt.spawn(async move {
+            if let Some(l) = &link {
+                while !l.socket().exists() {
+                    time::sleep(Duration::from_millis(400)).await;
+                }
+            }
             loop {
-                let s = match time::timeout(Duration::from_secs(20), sample(&host)).await {
-                    Ok(Ok(s)) => s,
-                    Ok(Err(e)) => Snapshot {
-                        error: e.to_string(),
-                        ..Default::default()
-                    },
-                    Err(_) => Snapshot {
-                        error: "采集超时".into(),
-                        ..Default::default()
-                    },
-                };
-                let stop = !s.error.is_empty();
+                let s =
+                    match time::timeout(Duration::from_secs(20), sample_via(&host, link.as_ref()))
+                        .await
+                    {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(e)) => Snapshot {
+                            error: e.to_string(),
+                            ..Default::default()
+                        },
+                        Err(_) => Snapshot {
+                            error: "采集超时".into(),
+                            ..Default::default()
+                        },
+                    };
+
                 if tx.send(s).await.is_err() {
                     break;
                 }
                 let _ = wake.try_send(());
-                if stop {
-                    break;
-                }
+
                 time::sleep(Duration::from_secs(10)).await;
             }
         });
@@ -215,7 +254,7 @@ mod tests {
         );
         assert_eq!(s.gpus[0][2], "50%");
         assert_eq!(s.gpus[1][3], "—");
-        assert!(s.total.ends_with("—"));
+        assert!(s.power.ends_with("—"));
         assert!(s.ram.contains("37.5%"));
         assert!(s.cpu.starts_with("0.0%"));
         assert!(s.containers[0].usage.contains("232.1%"));

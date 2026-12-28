@@ -1,56 +1,33 @@
-# FluxTerm 0.5 · macOS 原生终端
+# FluxTerm 0.6
 
-当前主线使用 Rust 2024、GPUI 0.2.2、alacritty_terminal 0.25.1、portable-pty、Tokio 和系统 OpenSSH。GPUI 在 macOS 上使用 Metal。窗口直接连接 PTY，应用不启动 HTTP 或 WebSocket 服务。Codex、Claude Code、OpenCode 等作为普通 CLI 在现有环境运行。
+面向 GPU 算子开发、推理服务部署和 AI Infra 的 macOS 原生终端。Rust、GPUI、Alacritty、Tokio、系统 OpenSSH。应用不使用浏览器或本机 Web 服务。
 
-## 构建与安装
+## 安装与运行
 
-本仓库是源代码。项目目标为 macOS 13 及以上。构建机需要 Apple 开发工具及 macOS SDK、rustup 和 Rust 1.91.1。首次构建下载锁定的依赖。GPUI 启用 runtime_shaders。构建用的 Rust 和 Apple 开发工具不属于安装后运行依赖。
+在 Actions 里下载成功构建的 FluxTerm-0.6-macOS，解压，打开 DMG，将 FluxTerm 拖到应用程序。支持 macOS 13+，Intel 与 Apple Silicon 通用。仅本地临时签名，尚未做 Apple Developer ID 签名或公证。请遵守设备安全设置。
 
-- 开发运行用 `cargo run --locked`，或用 `cargo run --locked -- gpu01` 连接已有 SSH 别名。
-- 在 Mac 上运行 `bash build-mac.command` 会构建两种架构，用 lipo 合并、临时签名并校验镜像。产物为 dist/FluxTerm-0.5.dmg。重复运行会覆盖同名产物。
-- 也可将此目录的内容作为仓库根目录，保留 .github/workflows/macos.yml。在 GitHub Actions 运行 FluxTerm macOS，成功后从构建产物中取得 DMG。工作流只上传至该仓库的 Actions 构建产物，没有发布步骤。
-- 打开生成的 DMG 后，将 FluxTerm 拖入 Applications。使用本地临时签名，未做 Developer ID 签名和 Apple 公证，系统可能拦截。请遵守设备安全设置。
+## SSH
+
+按 ⌘T 或点击 + SSH，输入别名、user@host、user@host:2222 或 ssh -p 2222 user@host 后回车。IPv6 带端口时用 user@[::1]:2222。跳板机、私钥等沿用 ~/.ssh/config。请在终端内核验主机指纹和完成登录。不要在地址栏粘贴密码。
+
+监控、同目标分屏和容器入口通过私有 OpenSSH 控制套接字复用已认证连接。登录前面板等待连接，连接中断后按 ⌘R 重试。主连接在最后一条通道关闭后可保留约 10 秒。要求目标允许复用会话、执行 sh -s。仅在标签级别切换监控主机，终端内手动 ssh 不改变侧栏目标。监控不存储密码。
 
 ## 操作
 
-| 操作 | 快捷键 |
+| 功能 | 快捷键 |
 |---|---|
-| 新开本地 Shell | ⌘N |
-| 新 SSH 会话 | ⌘T，输入别名或 user@host 后按回车，Esc 取消 |
-| 同主机独立分屏、切换单双栏 | ⌘D、⌘S |
-| 切换标签、关闭非最后一个标签 | ⌘1 到 ⌘9、⌘W |
-| 鼠标拖选后复制、粘贴 | ⌘C、⌘V |
-| 显示监控、暂停采集、刷新或重连已结束的会话 | ⌘B、⌘P、⌘R |
-| 退出 | ⌘Q |
+| 本地 / 远程 | ⌘N / ⌘T |
+| 同主机分屏 / 切换单双栏 | ⌘D / ⌘S |
+| 聚焦、关闭非最后一个标签 | ⌘1–9、⌘W |
+| 拖选复制、粘贴 | ⌘C、⌘V |
+| 监控显示、暂停、重试 | ⌘B、⌘P、⌘R |
 
-点击容器旁的“进入”会打开独立 PTY，调用 docker 或 podman exec -it 启动 sh。容器需含有 sh。关闭标签直接结束会话，长任务请使用远端 tmux。终端不会自动恢复已断开的进程。
+窗口宽度超过 780 点时显示数字侧栏。每轮完成后等待约 10 秒，只保留最新快照。窗口失焦、面板隐藏或暂停时取消采集。NVIDIA 依赖目标的 nvidia-smi，AMD 优先用 Linux sysfs。未读到的指标显示为横线。容器入口需要目标用户可访问 Docker 或 Podman，容器中有 sh。容器 CPU 的 100% 约等于一个逻辑核。
 
-## 监控与性能
+## 开发
 
-仅保留当前快照。前台窗口宽度超过 780 像素且面板可见时，采集结束后等待 10 秒再采集。窗口失焦、面板收起或暂停时取消采集。终端接收数据时通过有界通知唤醒 GPUI，空闲时无需固定帧率轮询。GPU 行展示利用率、显存百分比、功耗和温度。展开设备详情查看型号、容量、功耗上限、CPU 亲和性等。
-
-监控目标为当前标签建立的本机或 SSH 主机。手动在 Shell 内二次 SSH 或进入容器不会改变监控主机。单独的 SSH 采集连接使用 BatchMode 和严格的主机密钥检查。首次交互登录核对主机指纹后，可用密钥或 SSH Agent 登录并刷新。端口、密钥与跳板机沿用 ~/.ssh/config。
-
-Linux NVIDIA 需要 nvidia-smi，AMD 优先读取驱动 sysfs。部分其他工具输出在设备详情中。Mac 本机不提供 Apple GPU 专用统计。未读到的数值显示为横线。容器依赖目标机器已有的运行时与权限，CPU 百分比可以超过 100%。
-
-## 代码和测试
-
-- src/main.rs 包含 GPUI 窗口、标签、分屏、键盘、鼠标和侧栏。
-- src/lib.rs 包含 PTY、终端状态、字符属性和选区。
-- src/monitor.rs 包含 Tokio 采集任务、超时、取消和数据解析。
-- probe.sh 随构建嵌入程序，远端无需另装采集服务。flux 是可选的独立命令行工具。
-- macos 和 build-mac.command 用于包装 macOS 应用。
-
-```sh
-cargo fmt --check
-cargo check --locked
-cargo test --locked --no-default-features --lib
-sh tests/smoke.sh
-sh tests/ssh.sh
-```
-
-桌面目标为 macOS。Linux 可做源码检查和核心测试。最后一项是 Linux 回环 SSH 集成测试，依赖 sshd、ssh-keygen、Python 3 和 util-linux script，使用临时密钥与独立配置。该环境的 sshd 受限，测试包装器使用 ssh -T 和远端 script，发布代码使用 ssh -tt。GPU 与容器冒烟测试使用模拟命令。尚未完成 macOS 真机启动、实际加速卡和容器测试、中文输入法合成及复杂字符宽度适配。未提供实测性能对比。
-
-## 免开发环境安装的发行检查
-
-推送到专用分支 fluxterm-native-build 也会触发 macOS 构建。在打包前，macos/check-links.sh 用 otool 分别检查两个架构直接链接的动态库，只接受 /usr/lib 和 /System/Library。检查不涉及运行时启动的外部命令。应用内嵌监控脚本，使用系统 Shell 和 SSH。GPU 和容器信息来自被监控节点已有的驱动与运行时。构建成功后只需分发 DMG。
+- macOS SDK、Rust 1.91.1。用 cargo run --locked 启动。bash build-mac.command 构建并校验通用镜像。
+- src/main.rs 管理窗口、可见行缓存、侧栏。src/ime.rs 接入系统输入法，组合文本留在界面，确认后发往 PTY。
+- src/lib.rs 用后台线程读取和解析 PTY。src/ssh.rs 解析地址并管理控制目录。src/monitor.rs 和内嵌 probe.sh 负责采集和格式化。
+- 核心测试用 cargo test --locked --no-default-features --lib。macOS 上 cargo test --locked --bin fluxterm 覆盖输入法组合范围。sh tests/smoke.sh 使用模拟硬件输出。
+- Linux 上 sh tests/ssh.sh 需要 Python 3、OpenSSH 和 util-linux。测试只监听回环地址，使用临时密钥，以远端 script 提供交互终端。完成认证后移走测试私钥，再验证监控能通过已有连接读取远端信息。生产代码使用 ssh -tt。

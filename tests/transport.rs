@@ -5,9 +5,35 @@ use std::{thread, time::Duration};
 fn transport() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let snap = rt.block_on(monitor::sample("lab")).unwrap();
-    assert!(snap.ram.contains("GiB"));
+    assert!(snap.capacity.contains("GiB"));
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let mut pane = Session::open("lab", tx).unwrap();
+    let link = pane.link.clone().unwrap();
+    for _ in 0..100 {
+        if link.socket().exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(40))
+    }
+    assert!(
+        link.socket().exists(),
+        "{}",
+        pane.lines()
+            .iter()
+            .flatten()
+            .map(|c| c.0)
+            .collect::<String>()
+    );
+    // Force the second channel to use the established authenticated connection.
+    std::fs::rename(
+        std::env::var("FT_TEST_KEY").unwrap(),
+        std::env::var("FT_HIDDEN_KEY").unwrap(),
+    )
+    .unwrap();
+    let remote = rt
+        .block_on(monitor::sample_via("lab", Some(&link)))
+        .unwrap();
+    assert_eq!(remote.node, snap.node);
     pane.send("echo flux-$((9*7))\rexit\r");
     let mut screen = String::new();
     for _ in 0..300 {
