@@ -1,0 +1,51 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+if [[ "$(uname -s)" != Darwin ]]; then echo "原生应用需要在 macOS 上构建"; exit 1; fi
+export MACOSX_DEPLOYMENT_TARGET=13.0
+export CARGO_TARGET_DIR="$PWD/target"
+export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+test -d "$SDKROOT"
+for tool in cargo rustup lipo codesign hdiutil; do command -v "$tool" >/dev/null || { echo "未找到 $tool";exit 1; };done
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+cargo test --locked --no-default-features --lib
+for arch in aarch64 x86_64;do
+ cargo build --locked --release --target "$arch-apple-darwin" --bin fluxterm
+done
+mkdir -p dist
+stage=$(mktemp -d "$PWD/dist/macos.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+app="$stage/FluxTerm.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp macos/Info.plist "$app/Contents/"
+cp macos/Terminal.icns "$app/Contents/Resources/"
+exe="$app/Contents/MacOS/FluxTerm"
+lipo -create target/{aarch64,x86_64}-apple-darwin/release/fluxterm -output "$exe"
+chmod 755 "$exe"
+lipo "$exe" -verify_arch arm64 x86_64
+lipo -info "$exe"
+bash macos/check-links.sh "$exe"
+plutil -lint "$app/Contents/Info.plist"
+codesign --force --sign - "$app"
+codesign --verify --strict --verbose "$app"
+ln -s /Applications "$stage/Applications"
+out="$PWD/dist/FluxTerm-0.5.dmg"
+hdiutil create -ov -volname FluxTerm -srcfolder "$stage" -format UDZO -fs HFS+ "$out"
+hdiutil verify "$out"
+shasum -a 256 "$out"
+echo "$out"
+if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+  # Launch only the app we just built, with a clean local shell.
+  SHELL=/bin/zsh "$exe" >"$CARGO_TARGET_DIR/launch.log" 2>&1 &
+  app_pid=$!
+  sleep 6
+  if kill -0 "$app_pid" 2>/dev/null; then
+    echo "Native process running after six seconds"
+    kill "$app_pid" || true
+    wait "$app_pid" || true
+  else
+    echo "::warning::Launch check inconclusive. Check GUI session and logs."
+    tail -30 "$CARGO_TARGET_DIR/launch.log"
+  fi
+fi

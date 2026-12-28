@@ -1,0 +1,25 @@
+name: FluxTerm macOS
+on:
+  workflow_dispatch:
+  push:
+    branches: ['fluxterm-native-build']
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare Rust
+        run: |
+          rustup toolchain install 1.91.1 --profile minimal
+          rustup override set 1.91.1
+      - name: Build and verify universal DMG
+        run: bash build-mac.command
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FluxTerm-0.5-macOS
+          path: dist/FluxTerm-0.5.dmg
+          if-no-files-found: error

@@ -1,0 +1,43 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+d=$(mktemp -d)
+trap 'if [ -n "${pid:-}" ]; then kill "$pid" 2>/dev/null || :; fi; rm -rf "$d"' EXIT
+for key in server client; do ssh-keygen -q -t ed25519 -N '' -f "$d/$key"; done
+port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
+cat >"$d/server.conf" <<END
+ListenAddress 127.0.0.1
+Port $port
+HostKey $d/server
+PidFile $d/pid
+AuthorizedKeysFile $d/client.pub
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AllowUsers $(id -un)
+END
+/usr/sbin/sshd -D -e -f "$d/server.conf" &
+pid=$!
+sleep 0.4
+echo "[127.0.0.1]:$port $(cat "$d/server.pub")" > "$d/known"
+cat > "$d/config" <<END
+Host lab
+ HostName 127.0.0.1
+ Port $port
+ IdentityFile $d/client
+ IdentitiesOnly yes
+ BatchMode yes
+ StrictHostKeyChecking yes
+ UserKnownHostsFile $d/known
+END
+printf '#!/bin/sh\nexec /usr/bin/ssh -F "%s/config" "$@"\n' "$d" > "$d/ssh"
+chmod +x "$d/ssh"
+export PATH="$d:$PATH"
+cat > "$d/ssh" <<END
+#!/bin/sh
+if [ "\$1" = -tt ]; then
+ shift
+ exec /usr/bin/ssh -F "$d/config" -T "\$@" 'script -qec sh /dev/null'
+fi
+exec /usr/bin/ssh -F "$d/config" "\$@"
+END
+cargo test --locked --no-default-features --test transport -- --ignored
