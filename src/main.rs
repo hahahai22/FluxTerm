@@ -1,3 +1,10 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+#[cfg(target_os = "macos")]
+const MONO: &str = "Menlo";
+#[cfg(windows)]
+const MONO: &str = "Consolas";
+#[cfg(target_os = "linux")]
+const MONO: &str = "DejaVu Sans Mono";
 mod containers;
 mod ime;
 use alacritty_terminal::vte::ansi::Color;
@@ -55,7 +62,7 @@ fn row(cells: Vec<fluxterm::Glyph>) -> CachedRow {
         } else {
             runs.push(TextRun {
                 len: ch.len_utf8(),
-                font: font("Menlo"),
+                font: font(MONO),
                 color,
                 background_color,
                 underline: None,
@@ -268,6 +275,11 @@ impl Desk {
         let k = &e.keystroke;
         let key = k.key.as_str();
         let m = k.modifiers;
+        let shortcut = if cfg!(target_os = "macos") {
+            m.platform
+        } else {
+            m.control && m.shift
+        };
         if self.pending.is_some() {
             cx.stop_propagation();
             if key == "escape" {
@@ -277,7 +289,7 @@ impl Desk {
             return;
         }
         // Printable text must reach the macOS input context once, including Space.
-        if !m.platform
+        if !shortcut
             && !m.control
             && (!self.ime.text.is_empty()
                 || (k.key_char.is_some()
@@ -301,16 +313,16 @@ impl Desk {
             return;
         }
         cx.stop_propagation();
-        if m.platform || m.shift || self.entry.is_some() {
+        if shortcut || m.shift || self.entry.is_some() {
             cx.notify()
         }
-        if self.entry.is_some() && m.platform && key == "w" {
+        if self.entry.is_some() && shortcut && key == "w" {
             self.close_dialog(cx);
             return;
         }
         if let Some(mut s) = self.entry.take() {
             self.error.clear();
-            if m.platform && key == "v" {
+            if shortcut && key == "v" {
                 if let Some(v) = cx.read_from_clipboard().and_then(|x| x.text()) {
                     s.push_str(v.trim())
                 }
@@ -340,7 +352,7 @@ impl Desk {
             return;
         }
         let i = self.active;
-        if m.platform {
+        if shortcut {
             match key {
                 "n" => self.add("local", false),
                 "b" => {
@@ -982,15 +994,25 @@ impl Render for Desk {
         } else if !self.error.is_empty() {
             self.error.clone()
         } else if self.panes[self.active].ended {
-            "Session closed   ⌘R reconnect".into()
+            if cfg!(target_os = "macos") {
+                "Session closed   ⌘R reconnect".into()
+            } else {
+                "Session closed   Ctrl+Shift+R reconnect".into()
+            }
         } else {
-            "⌘N 本机   ⌘T SSH   ⌘D 分屏   ⌘S 合并   ⌘B 监控   ⌘P 暂停   ⌘W 关闭   ⌘V 粘贴".into()
+            if cfg!(target_os = "macos") {
+                "⌘N 本机   ⌘T SSH   ⌘D 分屏   ⌘S 合并   ⌘B 监控   ⌘P 暂停   ⌘W 关闭   ⌘V 粘贴"
+                    .into()
+            } else {
+                "Ctrl+Shift  N 本机   T SSH   D 分屏   S 合并   B 监控   P 暂停   W 关闭   V 粘贴"
+                    .into()
+            }
         };
         div()
             .size_full()
             .flex()
             .flex_col()
-            .font_family("Menlo")
+            .font_family(MONO)
             .text_size(px(13.))
             .line_height(px(19.))
             .bg(rgb(0x0b1018))

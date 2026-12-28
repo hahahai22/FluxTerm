@@ -1,6 +1,6 @@
 [package]
 name="fluxterm"
-version="0.7.1"
+version="0.8.0"
 edition="2024"
 rust-version="1.91"
 
@@ -12,7 +12,7 @@ anyhow="1"
 tempfile="3"
 tokio={version="1",features=["rt-multi-thread","time","process","io-util","sync","macros"]}
 libc="=0.2.183"
-gpui={version="=0.2.2",default-features=false,features=["font-kit","runtime_shaders"],optional=true}
+gpui={version="=0.2.2",default-features=true,features=["runtime_shaders"],optional=true}
 [features]
 default=["desktop"]
 desktop=["dep:gpui"]

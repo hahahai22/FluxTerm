@@ -1,26 +1,121 @@
-name: FluxTerm macOS
+name: FluxTerm desktop release
 on:
   workflow_dispatch:
   push:
-    branches: ['main']
-    paths-ignore: ['tests/**', '.github/workflows/ssh.yml', '.github/workflows/macos.yml', 'README.md']
-    tags: ['v*']
+    branches: [main]
+    paths: ['.github/release-version']
 permissions:
   contents: read
+concurrency:
+  group: fluxterm-release-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
-  native:
-    runs-on: macos-26
-    timeout-minutes: 90
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.check.outputs.version }}
     steps:
       - uses: actions/checkout@v4
-      - name: Prepare Rust
+      - id: check
         run: |
+          v=$(cat .github/release-version)
+          [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          grep -Fx "version=\"$v\"" Cargo.toml
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+  build:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: macos-26, platform: macos}
+          - {runner: ubuntu-22.04, platform: linux}
+          - {runner: windows-2022, platform: windows}
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      CARGO_PROFILE_RELEASE_STRIP: debuginfo
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        shell: bash
+        run: |
+          set -eu
           rustup toolchain install 1.91.1 --profile minimal
           rustup override set 1.91.1
-      - name: Build and verify universal DMG
-        run: bash build-mac.command
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-x11-dev libfontconfig1-dev libxcb1-dev libwayland-dev libx11-dev libx11-xcb-dev libvulkan-dev mesa-vulkan-drivers xvfb xauth imagemagick fonts-noto-cjk
+      - name: Windows shader compiler
+        if: runner.os == 'Windows'
+        run: |
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$fxc) { throw "Windows SDK missing" }
+          "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+      - name: Build and test
+        if: runner.os != 'macOS'
+        shell: bash
+        run: |
+          set -eu
+          cargo test --locked --no-default-features --lib -- --nocapture
+          cargo build --locked --release --bin fluxterm
+          cargo test --locked --release --bin fluxterm
+      - name: macOS universal
+        if: runner.os == 'macOS'
+        run: |
+          bash build-mac.command
+          mv "dist/FluxTerm-$VERSION.dmg" "dist/FluxTerm-$VERSION-macos-universal.dmg"
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: bash .github/packaging/linux.sh
+      - name: Windows portable
+        if: runner.os == 'Windows'
+        run: ./.github/packaging/windows.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: FluxTerm-0.7.1-macOS
-          path: dist/FluxTerm-0.7.1.dmg
+          name: package-${{ matrix.platform }}
+          path: dist/*
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: Linux-window
+          path: /tmp/fluxterm-linux.png
+          if-no-files-found: ignore
+  publish:
+    if: github.ref == 'refs/heads/main'
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: package-*
+          path: assets
+          merge-multiple: true
+      - name: Verify and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd assets
+          files=("FluxTerm-$VERSION-macos-universal.dmg" "FluxTerm-$VERSION-windows-x64.zip" "FluxTerm-$VERSION-windows-x64.exe" "FluxTerm-$VERSION-linux-x86_64.tar.gz" "fluxterm_${VERSION}_amd64.deb")
+          for asset in "${files[@]}"; do test -s "$asset"; done
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+          tag="v$VERSION"
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --silent 2>/dev/null; then
+            echo "Tag already exists. Refusing to replace it."; exit 1
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "FluxTerm $tag" --notes-file ../.github/packaging/notes.md "${files[@]}" SHA256SUMS.txt
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url,assets,isDraft --jq '{url,isDraft,files:[.assets[].name]}'

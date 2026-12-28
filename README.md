@@ -1,10 +1,16 @@
-# FluxTerm 0.7.1
+# FluxTerm 0.8.0
 
-面向 GPU 算子开发、推理服务部署和 AI Infra 的 macOS 原生终端。Rust、GPUI、Alacritty、Tokio、系统 OpenSSH。应用不使用浏览器或本机 Web 服务。
+面向 GPU 算子开发、推理服务部署和 AI Infra 的跨平台原生终端。Rust、GPUI、Alacritty、Tokio、系统 OpenSSH。应用不使用浏览器或本机 Web 服务。
 
 ## 安装与运行
 
-在 Actions 里下载成功构建的 FluxTerm-0.7.1-macOS，解压，打开 DMG，将 FluxTerm 拖到应用程序。支持 macOS 13+，Intel 与 Apple Silicon 通用。仅本地临时签名，尚未做 Apple Developer ID 签名或公证。请遵守设备安全设置。
+从 [GitHub Releases](https://github.com/hahahai22/FluxTerm/releases/latest) 的 Assets 下载对应系统文件。无需安装 Rust。校验文件为 SHA256SUMS.txt。
+
+- macOS 13+ 使用通用 DMG，拖到应用程序。支持 Intel 和 Apple Silicon。仅临时签名，尚未通过 Apple 公证。
+- Windows 10 22H2 或 11 x64 使用 EXE 或解压 ZIP，运行 FluxTerm.exe。未签名。使用系统 PowerShell、ConPTY 和 OpenSSH 客户端。本机监控支持 CPU、内存、NVIDIA 和容器。SSH 服务器可使用完整的 Linux 采集脚本。
+- Linux x86_64 支持 X11 和 Wayland。Ubuntu 22.04 及以上用 deb 安装，其他兼容桌面系统解压 tar.gz 后运行 fluxterm。需要图形环境和 Vulkan 驱动。
+
+Linux、Windows 下将本文快捷键的 ⌘ 替换为 Ctrl+Shift。
 
 ## SSH
 
@@ -12,7 +18,7 @@
 
 按 ⌘T 或点击 + SSH，输入别名、user@host、user@host:2222 或 ssh -p 2222 user@host 后回车。IPv6 带端口时用 user@[::1]:2222。跳板机、私钥等沿用 ~/.ssh/config。请在终端内核验主机指纹和完成登录。不要在地址栏粘贴密码。
 
-监控、同目标分屏和容器入口通过私有 OpenSSH 控制套接字复用已认证连接。登录前面板等待连接，连接中断后按 ⌘R 重试。主连接在最后一条通道关闭后可保留约 10 秒。要求目标允许复用会话、执行 sh -s。仅在标签级别切换监控主机，终端内手动 ssh 不改变侧栏目标。监控不存储密码。
+在 macOS 和 Linux 上，监控、同目标分屏和容器入口通过私有 OpenSSH 控制套接字复用已认证连接。登录前面板等待连接，连接中断后按 ⌘R 重试。主连接在最后一条通道关闭后可保留约 10 秒。要求目标允许复用会话、执行 sh -s。仅在标签级别切换监控主机，终端内手动 ssh 不改变侧栏目标。监控不存储密码。Windows 远端监控与控制通过独立的 OpenSSH 会话进行，需要已信任的主机和可非交互登录的密钥或代理。仅密码登录仍可使用交互终端。
 
 ## 操作
 
@@ -36,7 +42,7 @@
 
 ## 容器管理
 
-右栏按容器展示运行状态、CPU、内存用量及占限额比例。运行中的容器排在前面。展开「管理」，运行中的容器可停止、重启、强制终止，已退出或已创建的容器可启动。暂停和其他过渡状态仅显示。每次操作需要点击确认，Esc 取消。强制终止使用 kill，可能丢失未保存的进度。没有删除、提权或自动重试。操作前会按完整 ID 校验名称和状态，完成后刷新。远端操作要求当前 SSH 复用通道有效。登录用户须有相应引擎权限。
+右栏按容器展示运行状态、CPU、内存用量及占限额比例。运行中的容器排在前面。展开「管理」，运行中的容器可停止、重启、强制终止，已退出或已创建的容器可启动。暂停和其他过渡状态仅显示。每次操作需要点击确认，Esc 取消。强制终止使用 kill，可能丢失未保存的进度。没有删除、提权或自动重试。操作前会按完整 ID 校验名称和状态，完成后刷新。在 macOS 和 Linux 上，远端操作要求当前 SSH 复用通道有效。登录用户须有相应引擎权限。
 
 Linux 上使用 nvidia-smi 的计算进程显存与 /proc 中的 cgroup 全长容器 ID 匹配，按 GPU 汇总。显示的是可归属的进程显存，不代表 SM 利用率。权限受限、MIG、MPS 或引擎和采集器不在同一主机等情况可能漏计。横线表示没有可归属的数据。容器内存百分比以引擎返回值为准。
 

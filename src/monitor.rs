@@ -90,26 +90,38 @@ impl Container {
     }
 }
 pub async fn control(host: &str, link: Option<&Link>, c: &Container, action: Action) -> Result<()> {
+    #[cfg(windows)]
+    let _ = link;
     ensure!(c.actions().contains(&action), "不支持此状态或容器");
+    #[cfg(windows)]
+    if host == "local" {
+        return crate::windows::control(c, action.verb()).await;
+    }
     let mut cmd = if host == "local" {
         Command::new("/bin/sh")
     } else {
-        let socket = link.ok_or_else(|| anyhow::anyhow!("未连接"))?.socket();
-        ensure!(socket.exists(), "SSH 已断开");
         let mut ssh = Command::new("ssh");
-        ssh.arg("-S")
-            .arg(socket)
-            .args([
-                "-T",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ProxyCommand=/usr/bin/false",
-                "-o",
-                "StrictHostKeyChecking=yes",
-            ])
-            .args(Endpoint::parse(host)?.args())
-            .arg("sh");
+        #[cfg(windows)]
+        ssh.creation_flags(0x08000000);
+        #[cfg(unix)]
+        {
+            let socket = link.ok_or_else(|| anyhow::anyhow!("未连接"))?.socket();
+            ensure!(socket.exists(), "SSH 已断开");
+            ssh.arg("-S")
+                .arg(socket)
+                .args(["-o", "ProxyCommand=/usr/bin/false"]);
+        }
+        ssh.args([
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=8",
+            "-o",
+            "StrictHostKeyChecking=yes",
+        ])
+        .args(Endpoint::parse(host)?.args())
+        .arg("sh");
         ssh
     };
     cmd.args(["-s", "--", &c.engine, &c.id, &c.name, action.verb()]);
@@ -305,11 +317,17 @@ pub async fn sample(host: &str) -> Result<Snapshot> {
     sample_via(host, None).await
 }
 pub async fn sample_via(host: &str, link: Option<&Link>) -> Result<Snapshot> {
+    #[cfg(windows)]
+    if host == "local" {
+        return crate::windows::probe().await;
+    }
     let dest = Endpoint::parse(host)?;
     let mut cmd = if host == "local" {
         Command::new("/bin/sh")
     } else {
         let mut c = Command::new("ssh");
+        #[cfg(windows)]
+        c.creation_flags(0x08000000);
         if let Some(l) = link {
             c.arg("-S").arg(l.socket());
         }

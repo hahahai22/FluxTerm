@@ -1,6 +1,8 @@
 mod accelerators;
 pub mod config;
 pub mod ssh;
+#[cfg(windows)]
+mod windows;
 use alacritty_terminal::{
     index::{Column, Line, Point},
     sync::FairMutex,
@@ -91,7 +93,7 @@ impl Session {
         shared: Option<Link>,
     ) -> Result<Self> {
         let dest = Endpoint::parse(host)?;
-        let link = if host == "local" {
+        let link = if host == "local" || cfg!(windows) {
             None
         } else {
             Some(match shared {
@@ -113,7 +115,13 @@ impl Session {
             c.args(["exec", "-it", name.as_str(), "sh"]);
             c
         } else if host == "local" {
+            #[cfg(windows)]
+            let mut c = CommandBuilder::new(windows::shell());
+            #[cfg(windows)]
+            c.arg("-NoLogo");
+            #[cfg(unix)]
             let mut c = CommandBuilder::new(std::env::var("SHELL").unwrap_or("/bin/sh".into()));
+            #[cfg(unix)]
             c.arg("-l");
             c
         } else {
@@ -124,13 +132,11 @@ impl Session {
                 "ServerAliveInterval=15",
                 "-o",
                 "ConnectTimeout=12",
-                "-o",
-                "ControlMaster=auto",
-                "-o",
-                "ControlPersist=10s",
-                "-S",
             ]);
-            c.arg(link.as_ref().unwrap().socket());
+            if let Some(l) = &link {
+                c.args(["-o", "ControlMaster=auto", "-o", "ControlPersist=10s", "-S"]);
+                c.arg(l.socket());
+            }
             c.args(dest.args());
             if let Some((engine, name)) = &target {
                 c.args([engine.as_str(), "exec", "-it", name.as_str(), "sh"]);
@@ -142,7 +148,7 @@ impl Session {
         if std::env::var_os("LANG").is_none() {
             cmd.env("LANG", "en_US.UTF-8");
         }
-        if let Some(home) = std::env::var_os("HOME") {
+        if let Some(home) = std::env::home_dir() {
             cmd.cwd(home);
         }
         Self::spawn(host, cmd, wake, target, link)
@@ -377,6 +383,30 @@ mod tests {
         assert!(valid_host("dev@gpu-1"));
     }
     #[test]
+    #[cfg(windows)]
+    fn conpty() {
+        let mut cmd = CommandBuilder::new("cmd.exe");
+        cmd.args(["/D", "/C", "echo FLUX_PTY_OK"]);
+        let mut pane =
+            Session::spawn("test", cmd, tokio::sync::mpsc::channel(1).0, None, None).unwrap();
+        for _ in 0..150 {
+            thread::sleep(std::time::Duration::from_millis(40));
+            pane.poll();
+            if pane
+                .lines()
+                .iter()
+                .flatten()
+                .map(|v| v.0)
+                .collect::<String>()
+                .contains("FLUX_PTY_OK")
+            {
+                return;
+            }
+        }
+        panic!("ConPTY returned no text");
+    }
+    #[test]
+    #[cfg(unix)]
     fn interactive() {
         let mut cmd = CommandBuilder::new("/bin/sh");
         cmd.args([
@@ -415,7 +445,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod performance {
     use super::*;
     #[test]

@@ -81,6 +81,11 @@ impl Endpoint {
 #[derive(Clone, Debug)]
 pub struct Link(Arc<tempfile::TempDir>);
 impl Link {
+    #[cfg(windows)]
+    pub fn new() -> Result<Self> {
+        bail!("SSH multiplexing unavailable")
+    }
+    #[cfg(unix)]
     pub fn new() -> Result<Self> {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::Builder::new().prefix("ft-").tempdir_in("/tmp")?;
