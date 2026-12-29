@@ -112,6 +112,7 @@ struct Desk {
     hidden: bool,
     visible: bool,
     details: bool,
+    expanded_cards: std::collections::BTreeSet<String>,
     manage: Option<String>,
     pending: Option<(fluxterm::monitor::Container, fluxterm::monitor::Action)>,
     busy: bool,
@@ -169,6 +170,7 @@ impl Desk {
         self.active = next;
         self.peer = peer;
         if active == i {
+            self.expanded_cards.clear();
             self.manage = None;
             self.pending = None;
             self.ime.clear();
@@ -202,6 +204,7 @@ impl Desk {
     }
     fn select(&mut self, i: usize) {
         if self.active != i {
+            self.expanded_cards.clear();
             self.manage = None;
             self.pending = None;
             self.ime.clear();
@@ -487,6 +490,55 @@ fn cells(values: &[String; 5], head: bool) -> Div {
     }
     row
 }
+fn process_panel(card: &fluxterm::ownership::Device) -> Div {
+    let mut d = div().flex_none().px_2().py_1().bg(rgb(0x0c151e));
+    if card.owners.is_empty() {
+        return d.child(small("未取得进程记录 · 空闲或权限不足"));
+    }
+    for group in &card.owners {
+        d = d.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .mt_1()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0x75dabe))
+                        .child(group.label.clone()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(0xafcaff))
+                        .child(group.usage.clone()),
+                ),
+        );
+        for p in &group.processes {
+            d = d.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(small(format!("PID {}", p.pid)).w(px(84.)).flex_none())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.))
+                            .child(p.name.clone()),
+                    )
+                    .child(small(fluxterm::ownership::size(p.mib)).flex_none()),
+            );
+        }
+    }
+    d
+}
 fn measure(label: &str, description: &str, metric: &str) -> Div {
     div()
         .flex_none()
@@ -701,12 +753,41 @@ impl Desk {
                     .map(String::from),
                     true,
                 ));
-                for (name, g) in a.models.iter().zip(&a.gpus) {
-                    if name == model {
-                        side = side.child(cells(g, false))
+                for (i, (name, g)) in a.models.iter().zip(&a.gpus).enumerate() {
+                    if name != model {
+                        continue;
+                    }
+                    let card = &a.devices[i];
+                    let key = card.key.clone();
+                    let open = self.expanded_cards.contains(&key);
+                    let mut line = g.clone();
+                    line[0] = format!("{} {}", if open { "▾" } else { "▸" }, g[0]);
+                    side = side.child(
+                        cells(&line, false)
+                            .id(("gpu", i))
+                            .cursor_pointer()
+                            .when(open, |d| d.bg(rgb(0x1a3036)))
+                            .hover(|d| d.bg(rgb(0x203642)))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                if !s.expanded_cards.remove(&key) {
+                                    s.expanded_cards.insert(key.clone());
+                                }
+                                cx.notify()
+                            })),
+                    );
+                    if open {
+                        side = side.child(process_panel(card))
                     }
                 }
             }
+            if !a.unmapped.is_empty() {
+                side =
+                    side.child(small(format!("卡号待核对 · {} 条记录", a.unmapped.len())).mt_2());
+                for line in &a.unmapped {
+                    side = side.child(small(line.clone()))
+                }
+            }
+            side = side.child(small("点击卡号查看容器和进程").mt_1());
             side = side.child(
                 div()
                     .flex()
@@ -1238,6 +1319,7 @@ fn main() {
                         hidden: false,
                         visible: false,
                         details: false,
+                        expanded_cards: Default::default(),
                         manage: None,
                         pending: None,
                         busy: false,

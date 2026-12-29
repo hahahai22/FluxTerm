@@ -1,5 +1,6 @@
 mod accelerators;
 pub mod config;
+pub mod ownership;
 pub mod ssh;
 #[cfg(windows)]
 mod windows;

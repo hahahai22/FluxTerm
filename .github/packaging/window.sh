@@ -21,6 +21,21 @@ for i in {1..5}; do
   echo "Rendered colors: $count"
   if [ "$count" -gt 64 ];then
     cp /tmp/view.png /tmp/Terminal.png
+    if [[ "${FT_DEMO:-}" = 1 ]]; then
+      sleep 4
+      win=$(xdotool getactivewindow)
+      xdotool type --delay 8 'docker top fluxterm-demo -eo pid,comm'
+      xdotool key Return
+      sleep 1
+      xdotool mousemove --window "$win" 940 218 click 1
+      xdotool mousemove 25 25
+      sleep 2
+      import -window "$win" /tmp/Ownership.png
+      xdotool mousemove --window "$win" 940 322 click 1
+      xdotool mousemove 25 25
+      sleep 2
+      import -window "$win" /tmp/TwoCards.png
+    fi
     xdotool key ctrl+shift+t
     sleep 2
     import -window root /tmp/Hosts.png

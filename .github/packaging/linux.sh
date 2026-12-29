@@ -40,17 +40,7 @@ if grep 'not found' "$stage/libs"; then exit 1; fi
 # Launch only the packaged application on a fresh virtual display.
 export BIN="$stage/check/usr/bin/fluxterm"
 if ! command -v xvfb-run >/dev/null; then echo "::warning::Xvfb unavailable"; exit 0; fi
-xvfb-run -a -s '-screen 0 1440x900x24' bash -c '
-  export SHELL=/bin/bash
-  "$BIN" > /tmp/flux-launch.log 2>&1 &
-  pid=$!
-  sleep 7
-  if kill -0 "$pid" 2>/dev/null; then
-    echo "Linux GUI process alive"
-    import -window root /tmp/fluxterm-linux.png || true
-    kill "$pid" || true
-  else
-    cat /tmp/flux-launch.log
-    echo "::warning::Virtual display launch inconclusive"
-  fi
-'
+if ! bash .github/packaging/demo.sh; then
+  echo "::warning::Sample GPU window not available; checking terminal on its own"
+  xvfb-run -a -s '-screen 0 1440x900x24' dbus-run-session bash .github/packaging/window.sh || true
+fi

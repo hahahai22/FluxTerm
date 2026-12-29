@@ -7,6 +7,8 @@ use tokio::{io::AsyncWriteExt, process::Command, sync::mpsc, task::JoinHandle, t
 pub type Wake = mpsc::Sender<()>;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
+    pub devices: Vec<crate::ownership::Device>,
+    pub unmapped: Vec<String>,
     pub gpus: Vec<[String; 5]>,
     pub models: Vec<String>,
     pub gpu_info: Vec<String>,
@@ -188,8 +190,7 @@ impl Snapshot {
         let mut load = "";
         let mut used = Some(0.);
         let mut total = Some(0.);
-        let mut ids = std::collections::HashMap::new();
-        let mut vram = std::collections::BTreeMap::new();
+
         for l in log.lines() {
             let parts: Vec<_> = l.split('|').map(str::trim).collect();
             match parts.as_slice() {
@@ -204,7 +205,10 @@ impl Snapshot {
                     a.ram = value(ratio(n, d), "%", 1);
                 }
                 ["GPU", idx, uuid, model, u, m, c, w, cap, temp] => {
-                    ids.insert(*uuid, *idx);
+                    a.devices.push(crate::ownership::Device {
+                        key: uuid.to_string(),
+                        ..Default::default()
+                    });
                     a.models.push(model.to_string());
                     let n = number(m).filter(|_| !m.ends_with('%')).map(|v| v / 1024.);
                     let d = number(c).map(|v| v / 1024.);
@@ -237,11 +241,7 @@ impl Snapshot {
                         value(number(cap), " W", 0)
                     ));
                 }
-                ["VRAM", id, uuid, mib] if valid_id(id) => {
-                    if let Some(v) = number(mib) {
-                        *vram.entry((*id, *uuid)).or_insert(0.) += v;
-                    }
-                }
+                ["PROC", ..] => {}
                 ["BOX", e, id, n, status] if valid_container(e, n) && valid_id(id) => {
                     a.containers.push(Container {
                         id: id.to_string(),
@@ -282,22 +282,7 @@ impl Snapshot {
                 _ => (),
             }
         }
-        for c in &mut a.containers {
-            if c.status != "running" {
-                continue;
-            }
-            let mut cards = Vec::new();
-            for (&(id, uuid), &mib) in &vram {
-                if id == c.id
-                    && let Some(index) = ids.get(uuid)
-                {
-                    cards.push(format!("#{index} {:.1} GiB", mib / 1024.))
-                }
-            }
-            if !cards.is_empty() {
-                c.vram = cards.join("  ")
-            }
-        }
+        crate::ownership::attach(&mut a, &log);
         a.containers.sort_by_key(|c| c.status != "running");
         a.cpu = cpu;
         a.cores = format!("{cores} 逻辑核");
@@ -442,9 +427,9 @@ mod tests {
         let id = "a".repeat(64);
         let id2 = "b".repeat(64);
         let a = Snapshot::parse(&format!(
-            "GPU|2|gpu-a|H100|50|44000|81920|20|700|40\nVRAM|{id}|gpu-a|1024\nVRAM|{id}|gpu-a|512\nBOX|docker|{id2}|dev|exited\nBOX|podman|{id}|serve|running\nCTR|podman|serve|123%|12GiB / 32GiB|37%"
+            "GPU|2|gpu-a|H100|50|44000|81920|20|700|40\nPROC|gpu-a|1|1024|{id}|test|0|smi\nPROC|gpu-a|2|512|{id}|test|0|smi\nBOX|docker|{id2}|dev|exited\nBOX|podman|{id}|serve|running\nCTR|podman|serve|123%|12GiB / 32GiB|37%"
         ));
-        assert_eq!(a.containers[0].vram, "#2 1.5 GiB");
+        assert_eq!(a.containers[0].vram, "NV #2 1.50 GiB");
         assert_eq!(
             a.containers[0].actions(),
             [Action::Stop, Action::Restart, Action::Kill]

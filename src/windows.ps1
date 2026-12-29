@@ -13,6 +13,13 @@ if (Get-Command nvidia-smi.exe -CommandType Application -ErrorAction SilentlyCon
   nvidia-smi.exe --query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,power.draw,power.limit,temperature.gpu --format=csv,noheader,nounits | ForEach-Object {
     "GPU|$($_ -replace ',\s*','|')"
   }
+  nvidia-smi.exe --query-compute-apps=gpu_uuid,pid,used_gpu_memory --format=csv,noheader,nounits | ForEach-Object {
+    $fields = $_ -split ',\s*'
+    if ($fields.Length -eq 3 -and $fields[1] -match '^[0-9]+$') {
+      $procName = (Get-Process -Id $fields[1] -ErrorAction SilentlyContinue).ProcessName -replace '[|\r\n]',' '
+      "PROC|$($fields[0])|$($fields[1])|$($fields[2])|?|$procName|0|smi"
+    }
+  }
 }
 foreach ($engine in 'docker','podman'){
   $exe = Get-Command "$engine.exe" -CommandType Application -ErrorAction SilentlyContinue

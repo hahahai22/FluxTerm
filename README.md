@@ -1,4 +1,4 @@
-# FluxTerm 0.8.0
+# FluxTerm 0.9.0
 
 面向 GPU 算子开发、推理服务部署和 AI Infra 的跨平台原生终端。Rust、GPUI、Alacritty、Tokio、系统 OpenSSH。应用不使用浏览器或本机 Web 服务。
 
@@ -44,7 +44,21 @@ Linux、Windows 下将本文快捷键的 ⌘ 替换为 Ctrl+Shift。
 
 右栏按容器展示运行状态、CPU、内存用量及占限额比例。运行中的容器排在前面。展开「管理」，运行中的容器可停止、重启、强制终止，已退出或已创建的容器可启动。暂停和其他过渡状态仅显示。每次操作需要点击确认，Esc 取消。强制终止使用 kill，可能丢失未保存的进度。没有删除、提权或自动重试。操作前会按完整 ID 校验名称和状态，完成后刷新。在 macOS 和 Linux 上，远端操作要求当前 SSH 复用通道有效。登录用户须有相应引擎权限。
 
-Linux 上使用 nvidia-smi 的计算进程显存与 /proc 中的 cgroup 全长容器 ID 匹配，按 GPU 汇总。显示的是可归属的进程显存，不代表 SM 利用率。权限受限、MIG、MPS 或引擎和采集器不在同一主机等情况可能漏计。横线表示没有可归属的数据。容器内存百分比以引擎返回值为准。
+## 每张卡的显存归属
+
+在本地 Linux 或通过「＋ SSH」连接 Linux 宿主机后，点击右栏的 ▸ 卡号，可以同时展开多张卡。每组显示容器名、引擎和显存小计。组内按用量列出宿主机 PID、进程短名和显存（MiB）。下方的容器行反向列出该容器使用的卡。按卡独立计算，同一 PID 横跨多卡时分别显示。
+
+| 设备 | 进程记录来源 |
+|---|---|
+| NVIDIA | nvidia-smi 计算进程，用 GPU UUID 关联 |
+| AMD、海光 | KFD vram_ 文件通过 render minor 或 PCI 地址匹配；另支持 amd-smi process 及带明确设备号的 SMI details 表。GPU(s) 或 DCU(s) 数量列不用于分摊 |
+| 昇腾 | npu-smi info 进程表，按板卡和 PID 汇总不同芯片 |
+| 昆仑芯 | xpu_smi 或 xpu-smi 进程表，识别 XI / CI |
+| 寒武纪 | cnmon 进程表，识别 VF / MI |
+
+采集端只对驱动报告的 PID 读取 /proc 中的 comm 和 cgroup，使用完整容器 ID 关联同一宿主机的 Docker 或 Podman。未解析到名称时显示短 ID。宿主机进程和归属未知的进程单列。无法确认卡号的记录不计入卡内小计。横线表示无读数，≥ 表示部分进程缺失数值。进程名可能受内核长度限制。不会发送完整命令行。
+
+驱动缓存、共享内存、MPS/MIG、进程退出、权限及命名空间差异均会影响结果，进程小计不保证等于整卡用量。没有逐卡数据时不会按比例猜测。Windows 本机仅尝试 NVIDIA 进程显示，无法直接映射 Docker Desktop 虚拟机内的 PID。三端连到 Linux 服务器均使用同一套采集逻辑。用 cargo test --locked --no-default-features --test ownership 运行 Linux 模拟驱动端到端测试。
 
 ## 多厂商加速卡
 
@@ -59,4 +73,4 @@ Linux 上使用 nvidia-smi 的计算进程显存与 /proc 中的 cgroup 全长�
 | 昆仑芯 XPU | xpu_smi 或 xpu-smi 的 XPU-Util 和全局显存，不累计 L3 |
 | 寒武纪 MLU | cnmon 双行表格 |
 
-多厂商适配使用示例输出验证，驱动版本和多芯片板卡可能有格式差异。仅 NVIDIA 实现容器显存归属，其余引擎照常显示容器 CPU、内存和管理入口。
+多厂商适配使用示例输出验证，驱动版本和多芯片板卡可能有格式差异。
