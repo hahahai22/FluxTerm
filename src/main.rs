@@ -103,6 +103,7 @@ struct Desk {
     menu: Option<tabs::Menu>,
     last_title: String,
     ime: ime::Composition,
+    font_size: u8,
     anchor: (f32, f32),
     wheel: f32,
     active: usize,
@@ -128,6 +129,10 @@ struct Desk {
     error: String,
 }
 impl Desk {
+    fn metrics(&self, input: bool) -> (f32, f32, f32) {
+        let size = if input && self.entry.is_some() { 13. } else { self.font_size as f32 };
+        (size, size * 7.84 / 13., (size * 19. / 13.).round())
+    }
     fn open_ssh(&mut self, cx: &mut Context<Self>) {
         self.ime.clear();
         self.error.clear();
@@ -413,6 +418,9 @@ impl Desk {
         let i = self.active;
         if shortcut {
             match key {
+                "=" | "+" | "plus" | "equal" => self.font_size = (self.font_size + 1).min(32),
+                "-" | "_" | "minus" | "underscore" => self.font_size = (self.font_size - 1).max(9),
+                "0" | ")" | "parenright" => self.font_size = 13,
                 "n" => self.add("local", false),
                 "b" => {
                     self.hidden = !self.hidden;
@@ -1029,16 +1037,19 @@ impl Render for Desk {
         );
         let palette = self.theme.palette();
         let cursor_fg = theme::contrast(palette[3]);
+        let (size, cell, line_h) = self.metrics(false);
         let mut body = div().flex().flex_1().min_h_0();
         for (column, i) in indices.into_iter().enumerate() {
             let left = pw * column as f32 + 10.;
             let p = &mut self.panes[i];
             p.resize(
-                ((pw - 26.) / 7.84) as usize,
-                ((height - 110.) / 19.) as usize,
+                ((pw - 26.) / cell) as usize,
+                ((height - 110.) / line_h) as usize,
             );
             let mut panel = div()
                 .w(px(pw))
+                .text_size(px(size))
+                .line_height(px(line_h))
                 .flex_none()
                 .overflow_hidden()
                 .p(px(10.))
@@ -1052,10 +1063,11 @@ impl Render for Desk {
                     MouseButton::Left,
                     cx.listener(move |s, e: &MouseDownEvent, _, cx| {
                         s.select(i);
-                        s.panes[i].select_at(
-                            (f32::from(e.position.x) - left) / 7.84,
-                            (f32::from(e.position.y) - 58.) / 19.,
-                            true,
+                        s.panes[i].select_click(
+                            (f32::from(e.position.x) - left) / cell,
+                            (f32::from(e.position.y) - 58.) / line_h,
+                            e.click_count as usize,
+                            e.modifiers.alt,
                         );
                         cx.notify()
                     }),
@@ -1063,16 +1075,16 @@ impl Render for Desk {
                 .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
                     if e.pressed_button == Some(MouseButton::Left) && s.active == i {
                         s.panes[i].select_at(
-                            (f32::from(e.position.x) - left) / 7.84,
-                            (f32::from(e.position.y) - 58.) / 19.,
+                            (f32::from(e.position.x) - left) / cell,
+                            (f32::from(e.position.y) - 58.) / line_h,
                             false,
                         );
                         cx.notify()
                     }
                 }))
                 .on_scroll_wheel(cx.listener(move |s, e: &ScrollWheelEvent, _, cx| {
-                    let dy = f32::from(e.delta.pixel_delta(px(19.)).y);
-                    s.wheel += dy / 19.;
+                    let dy = f32::from(e.delta.pixel_delta(px(line_h)).y);
+                    s.wheel += dy / line_h;
                     let lines = s.wheel.trunc() as i32;
                     if lines != 0 {
                         s.wheel -= lines as f32;
@@ -1089,7 +1101,7 @@ impl Render for Desk {
                 cache[y] = row(cells, &palette, cursor_fg)
             }
             for (text, runs) in cache.iter() {
-                let line = div().h(px(19.)).flex_none().whitespace_nowrap();
+                let line = div().h(px(line_h)).flex_none().whitespace_nowrap();
                 panel = panel.child(if text.is_empty() {
                     line
                 } else {
@@ -1098,7 +1110,7 @@ impl Render for Desk {
             }
             if self.active == i {
                 let (x, y) = p.cursor();
-                self.anchor = (left + x as f32 * 7.84, 58. + y as f32 * 19.);
+                self.anchor = (left + x as f32 * cell, 58. + y as f32 * line_h);
             }
             body = body.child(panel);
         }
@@ -1116,6 +1128,7 @@ impl Render for Desk {
         if let Some(s) = &addr {
             self.anchor = (x + 29. + s.chars().count() as f32 * 7.84, 129.)
         }
+        let (ime_size, _, ime_height) = self.metrics(true);
         let entity = cx.entity();
         let focus = self.focus.clone();
         let renaming = self.rename_target();
@@ -1160,7 +1173,11 @@ impl Render for Desk {
                     .bg(rgb(ui().bar))
                     .px_3()
                     .py_2()
-                    .child(status),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().truncate().child(status))
+                    .child(small(format!("{} px", self.font_size))),
             )
             .child(
                 canvas(
@@ -1308,6 +1325,8 @@ impl Render for Desk {
                         .absolute()
                         .left(px(self.anchor.0.min((width - 180.).max(0.))))
                         .top(px(self.anchor.1))
+                        .text_size(px(ime_size))
+                        .line_height(px(ime_height))
                         .bg(rgb(ui().active))
                         .text_color(rgb(ui().accent))
                         .px_1()
@@ -1383,9 +1402,7 @@ fn main() {
                                 .update(cx, |s, cx| {
                                     let mut dirty = false;
                                     for (i, p) in s.panes.iter_mut().enumerate() {
-                                        if p.poll()
-                                            && (i == s.active || Some(i) == s.peer || p.ended)
-                                        {
+                                        if p.poll_visible(i == s.active || Some(i) == s.peer) {
                                             dirty = true
                                         }
                                     }
@@ -1407,7 +1424,7 @@ fn main() {
                             {
                                 break;
                             }
-                            Timer::after(Duration::from_millis(8)).await;
+                            Timer::after(Duration::from_millis(16)).await;
                         }
                     })
                     .detach();
@@ -1422,6 +1439,7 @@ fn main() {
                         menu: None,
                         last_title: String::new(),
                         ime: Default::default(),
+                        font_size: 13,
                         anchor: (10., 58.),
                         wheel: 0.,
                         active: 0,

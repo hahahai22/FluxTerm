@@ -113,12 +113,13 @@ impl EntityInputHandler for Desk {
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let (x, y) = self.anchor;
+        let (_, cell, line_h) = self.metrics(true);
         Some(Bounds::new(
             point(
-                b.left() + px(x + r.start.min(self.ime.len()) as f32 * 7.84),
+                b.left() + px(x + r.start.min(self.ime.len()) as f32 * cell),
                 b.top() + px(y),
             ),
-            size(px(2.), px(19.)),
+            size(px(2.), px(line_h)),
         ))
     }
     fn character_index_for_point(

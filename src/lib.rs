@@ -231,6 +231,15 @@ impl Session {
             self.dims = next;
         }
     }
+    // Hidden PTYs still parse every byte. Keep their data bit set so later
+    // writes coalesce until the next paint. EOF must always reach the tab.
+    pub fn poll_visible(&mut self, visible: bool) -> bool {
+        if visible || self.dirty.load(Ordering::Acquire) == 2 {
+            self.poll()
+        } else {
+            false
+        }
+    }
     pub fn poll(&mut self) -> bool {
         let changed = self.dirty.swap(0, Ordering::AcqRel);
         self.ended |= changed == 2;
@@ -262,6 +271,9 @@ impl Session {
         self.term.lock().mode().contains(TermMode::APP_CURSOR)
     }
     pub fn select_at(&mut self, x: f32, y: f32, begin: bool) {
+        self.select_click(x, y, usize::from(begin), false)
+    }
+    pub fn select_click(&mut self, x: f32, y: f32, clicks: usize, block: bool) {
         use alacritty_terminal::{
             index::{Column, Line, Point, Side},
             selection::{Selection, SelectionType},
@@ -279,8 +291,14 @@ impl Session {
         } else {
             Side::Right
         };
-        if begin {
-            term.selection = Some(Selection::new(SelectionType::Simple, pt, side))
+        if clicks != 0 {
+            let kind = match clicks {
+                _ if block => SelectionType::Block,
+                1 => SelectionType::Simple,
+                2 => SelectionType::Semantic,
+                _ => SelectionType::Lines,
+            };
+            term.selection = Some(Selection::new(kind, pt, side))
         } else if let Some(s) = term.selection.as_mut() {
             s.update(pt, side)
         }
@@ -301,6 +319,9 @@ impl Session {
     }
     pub fn changed_rows(&mut self, all: bool) -> Vec<(usize, Vec<Glyph>)> {
         let mut term = self.term.lock();
+        // A tab becoming visible may still have a pending data bit. Never
+        // consume EOF here. Holding the grid lock prevents lost updates.
+        let _ = self.dirty.compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire);
         let indices: Vec<_> = if all || self.force {
             (0..self.dims.1).collect()
         } else {
@@ -326,7 +347,8 @@ impl Session {
                 }
                 let cursor =
                     content.cursor.point == pt && content.mode.contains(TermMode::SHOW_CURSOR);
-                let bg = if content.selection.is_some_and(|s| s.contains(pt)) {
+                let selected = content.selection.is_some_and(|s| s.contains(pt));
+                let bg = if selected {
                     Color::Spec(alacritty_terminal::vte::ansi::Rgb {
                         r: 44,
                         g: 73,
@@ -335,11 +357,16 @@ impl Session {
                 } else {
                     cell.bg
                 };
-                let inverse = cell.flags.contains(Flags::INVERSE);
-                row.push((cell.c, cell.fg, bg, cursor, inverse));
+                let fg = if selected {
+                    Color::Spec(alacritty_terminal::vte::ansi::Rgb { r: 245, g: 249, b: 255 })
+                } else {
+                    cell.fg
+                };
+                let inverse = !selected && cell.flags.contains(Flags::INVERSE);
+                row.push((cell.c, fg, bg, cursor, inverse));
                 if let Some(extra) = cell.zerowidth() {
                     for ch in extra {
-                        row.push((*ch, cell.fg, bg, false, inverse))
+                        row.push((*ch, fg, bg, false, inverse))
                     }
                 }
             }
@@ -438,6 +465,13 @@ mod tests {
         s.select_at(0., y, true);
         s.select_at(8.8, y, false);
         assert_eq!(s.selected().as_deref(), Some("result=42"));
+        s.select_click(3., y, 2, false);
+        assert!(s.selected().unwrap().starts_with("result"));
+        s.select_click(4., y, 3, false);
+        assert_eq!(s.selected().unwrap().trim_end(), "result=42");
+        s.select_click(0., y, 1, true);
+        s.select_at(5.8, y, false);
+        assert_eq!(s.selected().unwrap().trim_end(), "result");
         let text: String = s.lines().iter().flatten().map(|c| c.0).collect();
         assert!(
             text.contains("20 80") && text.contains("result=42") && s.ended,
@@ -449,6 +483,23 @@ mod tests {
 #[cfg(all(test, unix))]
 mod performance {
     use super::*;
+    #[test]
+    fn hidden_output_coalesces_until_paint_without_losing_eof() {
+        let (wake, _) = tokio::sync::mpsc::channel(1);
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", "read line"]);
+        let mut p = Session::spawn("background", cmd, wake, None, None).unwrap();
+        p.dirty.store(1, Ordering::Release);
+        assert!(!p.poll_visible(false));
+        assert_eq!(p.dirty.load(Ordering::Acquire), 1);
+        p.changed_rows(false);
+        assert_eq!(p.dirty.load(Ordering::Acquire), 0);
+        p.dirty.store(2, Ordering::Release);
+        p.changed_rows(false);
+        assert!(p.poll_visible(false) && p.ended);
+        assert!(!p.poll_visible(false));
+        p.send("done\r");
+    }
     #[test]
     fn burst_and_incremental_damage() {
         let mut cmd = CommandBuilder::new("/bin/sh");
