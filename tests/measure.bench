@@ -1,0 +1,15 @@
+
+#[cfg(test)]
+fn measure_metric(label: &str, n: usize, mut f: impl FnMut()) {
+    f();
+    let mut times = Vec::new();
+    for _ in 0..7 {
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            f();
+        }
+        times.push(t.elapsed().as_nanos() / n as u128);
+    }
+    times.sort_unstable();
+    println!("METRIC {label} ns {}", times[3]);
+}

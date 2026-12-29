@@ -1,0 +1,24 @@
+name: Compare terminal performance
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  bench:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[perf-check]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Prepare Linux desktop
+        run: |
+          rustup toolchain install 1.91.1 --profile minimal
+          rustup override set 1.91.1
+          bash .github/packaging/linux-libraries.sh
+      - name: Compare identical release workloads
+        run: bash tests/compare.sh

@@ -1,0 +1,14 @@
+#[cfg(test)]
+mod profile_styles {
+    use super::{measure_metric, theme, row, Color, NamedColor};
+    use std::hint::black_box;
+    #[test]
+    fn profile_work_rows() {
+        let palette = theme::Settings::default().palette();
+        let cells = (0..120).map(|i| ('x', Color::Indexed((i / 30 + 2) as u8),
+            Color::Named(NamedColor::Background), false, false)).collect::<Vec<_>>();
+        measure_metric("style_120", 20000, || {
+            black_box(row(black_box(cells.clone()), &palette, 0));
+        });
+    }
+}

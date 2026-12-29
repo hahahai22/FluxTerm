@@ -1,7 +1,7 @@
 //! Join only exact device keys and complete cgroup IDs. Never divide a PID-wide
 //! memory number among GPUs. KFD supersedes CLI data for the same card and PID.
 use crate::monitor::Snapshot;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Process {
@@ -37,12 +37,16 @@ pub fn size(mib: Option<f64>) -> String {
     }
 }
 fn sum(rows: &[Process]) -> String {
-    let known = rows.iter().filter_map(|p| p.mib).collect::<Vec<_>>();
-    if known.is_empty() {
+    let mut known = 0;
+    let mut total = 0.;
+    for mib in rows.iter().filter_map(|p| p.mib) {
+        known += 1;
+        total += mib;
+    }
+    if known == 0 {
         return "—".into();
     }
-    let partial = if known.len() != rows.len() { "≥" } else { "" };
-    let total = known.iter().sum::<f64>();
+    let partial = if known != rows.len() { "≥" } else { "" };
     let text = if total >= 1024. {
         format!("{:.2} GiB", total / 1024.)
     } else {
@@ -52,8 +56,10 @@ fn sum(rows: &[Process]) -> String {
 }
 pub(crate) fn attach(s: &mut Snapshot, log: &str) {
     let mut raw = BTreeMap::<(&str, u32), Parts>::new();
+    let mut fields = Vec::<&str>::with_capacity(9);
     for line in log.lines().filter(|l| l.starts_with("PROC|")) {
-        let fields = line.split('|').collect::<Vec<_>>();
+        fields.clear();
+        fields.extend(line.split('|').take(9));
         let ["PROC", key, pid, mem, cg, name, part, src] = fields.as_slice() else {
             continue;
         };
@@ -67,7 +73,7 @@ pub(crate) fn attach(s: &mut Snapshot, log: &str) {
         {
             continue;
         }
-        let entry = raw.entry((key, pid)).or_default();
+        let entry = raw.entry((*key, pid)).or_default();
         if *src == "kfd" && !entry.kfd {
             entry.kfd = true;
             entry.values.clear()
@@ -75,21 +81,24 @@ pub(crate) fn attach(s: &mut Snapshot, log: &str) {
         if entry.kfd && *src != "kfd" {
             continue;
         }
-        entry.name = name.trim();
-        entry.owner = cg;
+        entry.name = (*name).trim();
+        entry.owner = *cg;
         let value = mem
             .parse::<f64>()
             .ok()
             .filter(|n| n.is_finite() && *n >= 0.);
         entry
             .values
-            .entry(part)
+            .entry(*part)
             .and_modify(|v| {
                 if *v != value {
                     *v = None
                 }
             })
             .or_insert(value);
+    }
+    if raw.is_empty() {
+        return;
     }
     let mut lookup = BTreeMap::new();
     for (i, d) in s.devices.iter().enumerate() {
@@ -121,6 +130,22 @@ pub(crate) fn attach(s: &mut Snapshot, log: &str) {
             .push(Process { pid, name, mib });
     }
     drop(lookup);
+    // Borrow the full IDs from the sample. Count active matches once across
+    // all cards so a shared ID can never be assigned to the wrong engine.
+    let mut matches = HashMap::<&str, (usize, usize)>::new();
+    for &(_, owner) in grouped.keys() {
+        if !owner.is_empty() {
+            matches.entry(owner).or_default();
+        }
+    }
+    for (i, c) in s.containers.iter().enumerate() {
+        if matches!(c.status.as_str(), "running" | "paused")
+            && let Some((index, count)) = matches.get_mut(c.id.as_str())
+        {
+            *index = i;
+            *count += 1;
+        }
+    }
     for ((i, owner), mut rows) in grouped {
         rows.sort_by(|a, b| {
             b.mib
@@ -128,10 +153,8 @@ pub(crate) fn attach(s: &mut Snapshot, log: &str) {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         let usage = sum(&rows);
-        let mut matches = s.containers.iter_mut().filter(|c| {
-            c.id == owner && !owner.is_empty() && matches!(c.status.as_str(), "running" | "paused")
-        });
-        let label = if let (Some(c), None) = (matches.next(), matches.next()) {
+        let label = if let Some(&(index, 1)) = matches.get(owner) {
+            let c = &mut s.containers[index];
             let vendor = match s.devices[i].key.split('-').next().unwrap_or("") {
                 "AMD" => "AMD",
                 "DCU" => "DCU",
@@ -172,6 +195,22 @@ pub(crate) fn attach(s: &mut Snapshot, log: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ambiguous_active_ids_do_not_receive_vram() {
+        let id = "a".repeat(64);
+        let log = format!(
+            "GPU|0|gpu-0|H100|50|4096|8192|80|150|45\n\
+             PROC|gpu-0|12|256|{id}|worker|0|smi\n\
+             BOX|docker|{id}|first|running\n\
+             BOX|podman|{id}|second|paused"
+        );
+        let s = Snapshot::parse(&log);
+        assert!(s.containers.iter().all(|c| c.vram == "—"));
+        assert_eq!(s.devices[0].owners[0].label, "容器 aaaaaaaaaaaa…");
+        let s = Snapshot::parse(&log.replace("first|running", "first|exited"));
+        assert_eq!(s.devices[0].owners[0].label, "second · podman");
+        assert_eq!(s.containers[1].vram, "NV #0 256 MiB");
+    }
     #[test]
     fn same_index_distinct_cards_and_pids() {
         let id = "f".repeat(64);

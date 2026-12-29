@@ -80,6 +80,7 @@ pub struct Session {
     term: Arc<FairMutex<Term<Replies>>>,
     dirty: Arc<AtomicU8>,
     force: bool,
+    repaint_pending: bool,
     pub link: Option<Link>,
     tracking: Option<String>,
     route_dirty: Arc<std::sync::atomic::AtomicBool>,
@@ -185,7 +186,8 @@ impl Session {
         self.tracking.as_deref()
     }
     pub fn take_route_change(&self) -> bool {
-        self.route_dirty.swap(false, Ordering::AcqRel) && self.tracking.is_some()
+        self.tracking.is_some() && self.route_dirty.load(Ordering::Acquire)
+            && self.route_dirty.swap(false, Ordering::AcqRel)
     }
     fn spawn(
         host: &str,
@@ -252,6 +254,7 @@ impl Session {
             term,
             dirty,
             force: true,
+            repaint_pending: false,
             link,
             master: pair.master,
             tracking: None,
@@ -276,7 +279,8 @@ impl Session {
     // Hidden PTYs still parse every byte. Keep their data bit set so later
     // writes coalesce until the next paint. EOF must always reach the tab.
     pub fn poll_visible(&mut self, visible: bool) -> bool {
-        if visible || self.dirty.load(Ordering::Acquire) == 2 {
+        let state = self.dirty.load(Ordering::Acquire);
+        if state == 2 || (visible && state != 0) {
             self.poll()
         } else {
             false
@@ -285,6 +289,7 @@ impl Session {
     pub fn poll(&mut self) -> bool {
         let changed = self.dirty.swap(0, Ordering::AcqRel);
         self.ended |= changed == 2;
+        self.repaint_pending |= changed != 0;
         changed != 0
     }
     pub fn send(&mut self, s: &str) {
@@ -356,6 +361,12 @@ impl Session {
         self.dims.1
     }
     pub fn changed_rows(&mut self, all: bool) -> Vec<(usize, Vec<Glyph>)> {
+        // poll() may have consumed the atomic flag before GPUI paints. Keep
+        // that pending bit until this frame, including after changing tabs.
+        if !all && !self.force && !self.repaint_pending && self.dirty.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        self.repaint_pending = false;
         let mut term = self.term.lock();
         // A tab becoming visible may still have a pending data bit. Never
         // consume EOF here. Holding the grid lock prevents lost updates.
@@ -375,11 +386,32 @@ impl Session {
         let content = term.renderable_content();
         let mut out = Vec::with_capacity(indices.len());
         for y in indices {
-            let mut row = Vec::with_capacity(self.dims.0);
             let line = Line(y as i32 - content.display_offset as i32);
-            for x in 0..self.dims.0 {
+            let source = &term.grid()[line];
+            let mut end = self.dims.0;
+            // Skip padding before allocating glyphs. Selection, colored
+            // spaces, wide cells and the cursor must remain visible.
+            if content.selection.is_none() {
+                let floor = if content.cursor.point.line == line {
+                    content.cursor.point.column.0 + 1
+                } else {
+                    0
+                };
+                while end > floor {
+                    let c = &source[Column(end - 1)];
+                    if c.c != ' ' || !matches!(c.bg, Color::Named(alacritty_terminal::vte::ansi::NamedColor::Background))
+                        || c.flags.intersects(Flags::INVERSE | Flags::WIDE_CHAR_SPACER | Flags::WIDE_CHAR)
+                        || c.zerowidth().is_some()
+                    {
+                        break;
+                    }
+                    end -= 1;
+                }
+            }
+            let mut row = Vec::with_capacity(end);
+            for x in 0..end {
                 let pt = Point::new(line, Column(x));
-                let cell = &term.grid()[pt];
+                let cell = &source[Column(x)];
                 if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                     continue;
                 }
@@ -544,6 +576,15 @@ mod performance {
         assert_eq!(p.dirty.load(Ordering::Acquire), 1);
         p.changed_rows(false);
         assert_eq!(p.dirty.load(Ordering::Acquire), 0);
+        assert!(p.changed_rows(false).is_empty());
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut *p.term.lock(), "日志\x1b[44m   \x1b[0m\x1b[?25l".as_bytes());
+        p.dirty.store(1, Ordering::Release);
+        let rows = p.changed_rows(false);
+        assert_eq!(rows[0].1.iter().map(|c| c.0).collect::<String>(), "日志   ");
+        p.select_click(0., 0., 1, false);
+        p.select_at(12.8, 0., false);
+        assert!(p.changed_rows(false)[0].1.len() >= 11);
         p.dirty.store(2, Ordering::Release);
         p.changed_rows(false);
         assert!(p.poll_visible(false) && p.ended);
@@ -569,7 +610,11 @@ mod performance {
         assert!(text.contains("中文完成"));
         let mut parser: Processor = Processor::new();
         parser.advance(&mut *pane.term.lock(), b"x");
+        pane.dirty.store(1, Ordering::Release);
+        assert!(pane.poll_visible(true));
+        assert!(!pane.poll_visible(true));
         let n = pane.changed_rows(false).len();
+        assert!(pane.changed_rows(false).is_empty());
         assert!((1..=2).contains(&n), "dirty rows: {n}");
         parser.advance(&mut *pane.term.lock(), "\r\n\x1b[8mconcealed秘密\x1b[0mvisible".as_bytes());
         let row: String = pane.lines().iter().flatten().map(|c| c.0).collect();

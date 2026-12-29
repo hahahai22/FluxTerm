@@ -18,8 +18,8 @@ fn hidden() -> Command {
     ]);
     cmd
 }
-pub async fn probe() -> Result<Snapshot> {
-    let out = hidden().arg(include_str!("windows.ps1")).output().await?;
+pub async fn probe(brief: bool) -> Result<Snapshot> {
+    let out = hidden().env("FT_BRIEF", if brief { "1" } else { "0" }).arg(include_str!("windows.ps1")).output().await?;
     ensure!(
         out.status.success(),
         "Windows 采集失败 {}",

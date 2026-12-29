@@ -24,6 +24,14 @@ for node in lab compute; do
     sleep .6
     import -window root /tmp/Compute.png
     check_title "$node"
+    xdotool mousemove --window "$win" 1135 72 click 1
+    xdotool mousemove 25 25
+    sleep 4
+    import -window root /tmp/Compact.png
+    xdotool mousemove --window "$win" 33 762 click 1
+    xdotool mousemove 25 25
+    sleep 4
+    check_title compute
   fi
 done
 for name in Returned Local; do

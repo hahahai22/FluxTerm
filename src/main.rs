@@ -36,10 +36,17 @@ fn ink(color: Color, palette: &theme::Palette) -> u32 {
 }
 type CachedRow = (SharedString, Vec<TextRun>);
 fn row(cells: Vec<fluxterm::Glyph>, palette: &theme::Palette, cursor_fg: u32) -> CachedRow {
-    let mut text = String::new();
-    let mut runs: Vec<TextRun> = vec![];
+    let mut text = String::with_capacity(cells.len());
+    let mut runs: Vec<TextRun> = Vec::new();
+    let mut previous = None;
     for (ch, c, bg, cursor, inverse) in cells {
         text.push(ch);
+        let style = (c, bg, cursor, inverse);
+        if previous == Some(style) {
+            runs.last_mut().unwrap().len += ch.len_utf8();
+            continue;
+        }
+        previous = Some(style);
         let fg = ink(c, palette);
         let back = ink(bg, palette);
         let (fg, back) = if cursor {
@@ -66,6 +73,13 @@ fn row(cells: Vec<fluxterm::Glyph>, palette: &theme::Palette, cursor_fg: u32) ->
                 strikethrough: None,
             })
         }
+    }
+    // Plain rows inherit the panel font and color. Avoid a per-frame
+    // TextRun clone and StyledText allocation for ordinary shell output.
+    if runs.len() == 1 && runs[0].background_color.is_none()
+        && runs[0].color == Hsla::from(rgb(palette[1]))
+    {
+        runs = Vec::new();
     }
     (text.into(), runs)
 }
@@ -107,6 +121,22 @@ mod tab_tests {
         assert_eq!(ctrl_char("1"), None);
     }
     #[test]
+    fn colored_and_plain_utf8_runs() {
+        use super::{row, Color, NamedColor};
+        let p = super::theme::Settings::default().palette();
+        let plain = |ch| (ch, Color::Named(NamedColor::Foreground), Color::Named(NamedColor::Background), false, false);
+        let cells = vec![plain('算'), plain('子')];
+        let (t, runs) = row(cells.clone(), &p, 0);
+        assert_eq!(t.len(), 6);
+        assert!(runs.is_empty());
+        let mut styled = cells;
+        let mut cursor = plain(' ');
+        cursor.3 = true;
+        styled.push(cursor);
+        let (_, runs) = row(styled, &p, 0);
+        assert_eq!(runs.iter().map(|r| r.len).collect::<Vec<_>>(), [6, 1]);
+    }
+    #[test]
     fn tab_close_preserves_selection() {
         assert_eq!(after_close(2, Some(1), 0, 3), (1, Some(0)));
         assert_eq!(after_close(2, Some(0), 2, 3), (0, None));
@@ -137,6 +167,8 @@ struct Desk {
     wake: Wake,
     paused: bool,
     hidden: bool,
+    brief: bool,
+    summary: String,
     visible: bool,
     details: bool,
     expanded_cards: std::collections::BTreeSet<String>,
@@ -269,6 +301,13 @@ impl Desk {
         self.expanded_cards.clear();
         self.details = false;
     }
+    fn set_brief(&mut self, brief: bool, cx: &mut Context<Self>) {
+        self.brief = brief;
+        self.hidden = false;
+        self.reset_target();
+        self.refresh(self.active);
+        cx.notify()
+    }
     fn refresh(&mut self, i: usize) {
         self.feed = None;
         if self.visible && !self.paused && !self.hidden && !self.panes[i].ended {
@@ -276,6 +315,7 @@ impl Desk {
                 self.panes[i].host.clone(),
                 self.panes[i].link.clone(),
                 self.panes[i].tracking().map(str::to_owned),
+                self.brief,
                 self.wake.clone(),
                 &self.rt,
             ));
@@ -794,6 +834,16 @@ impl Desk {
                                 host.clone()
                             }),
                     )
+                    .child(
+                        div()
+                            .id("compact")
+                            .cursor_pointer()
+                            .px_2()
+                            .text_color(rgb(ui().accent))
+                            .hover(|d| d.bg(rgb(ui().hover)))
+                            .child("精简")
+                            .on_click(cx.listener(|s, _, _, cx| s.set_brief(true, cx))),
+                    )
                     .child(small(label))
                     .child(
                         div()
@@ -1029,7 +1079,7 @@ impl Render for Desk {
             self.visible = visible;
             self.refresh(self.active)
         }
-        let side = if width > 780. && !self.hidden {
+        let side = if width > 780. && !self.hidden && !self.brief {
             348.
         } else {
             0.
@@ -1095,10 +1145,16 @@ impl Render for Desk {
                     .cursor_pointer()
                     .child(if self.hidden {
                         "显示监控"
+                    } else if self.brief {
+                        "展开监控"
                     } else {
                         "隐藏监控"
                     })
                     .on_click(cx.listener(|s, _, _, cx| {
+                        if s.brief && !s.hidden {
+                            s.set_brief(false, cx);
+                            return;
+                        }
                         s.hidden = !s.hidden;
                         s.refresh(s.active);
                         cx.notify()
@@ -1190,6 +1246,8 @@ impl Render for Desk {
                 let line = div().h(px(line_h)).flex_none().whitespace_nowrap();
                 panel = panel.child(if text.is_empty() {
                     line
+                } else if runs.is_empty() {
+                    line.child(text.clone())
                 } else {
                     line.child(StyledText::new(text.clone()).with_runs(runs.clone()))
                 })
@@ -1218,6 +1276,8 @@ impl Render for Desk {
         let entity = cx.entity();
         let focus = self.focus.clone();
         let renaming = self.rename_target();
+        let compact = self.brief && !self.hidden && width > 780. && self.entry.is_none()
+            && self.error.is_empty() && !self.panes[self.active].ended;
         let status = if renaming.is_some() {
             "回车保存    Esc 取消    清空名称可恢复默认".into()
         } else if self.entry.is_some() {
@@ -1229,6 +1289,18 @@ impl Render for Desk {
                 "Session closed   ⌘R reconnect".into()
             } else {
                 "Session closed   Ctrl+Shift+R reconnect".into()
+            }
+        } else if compact {
+            if self.paused || !self.visible {
+                "监控已暂停".to_string()
+            } else if let Some(a) = &self.stats {
+                if a.error.is_empty() {
+                    self.summary.clone()
+                } else {
+                    format!("监控重试中 · {}", a.error)
+                }
+            } else {
+                "正在确认监控目标…".to_string()
             }
         } else {
             if cfg!(target_os = "macos") {
@@ -1262,7 +1334,12 @@ impl Render for Desk {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().truncate().child(status))
+                    .when(compact, |bar| bar.child(
+                        div().id("expand-brief").cursor_pointer().flex_none().pr_3()
+                            .text_color(rgb(ui().accent)).child("监控 ↗")
+                            .on_click(cx.listener(|s, _, _, cx| s.set_brief(false, cx))),
+                    ))
+                    .child(div().flex_1().min_w_0().truncate().child(status))
                     .child(small(format!("{} px", self.font_size))),
             )
             .child(
@@ -1511,6 +1588,15 @@ fn main() {
                                     {
                                         if info.error.is_empty() {
                                             s.tab_data[s.active].followed = info.hops.last().cloned();
+                                            if s.brief {
+                                                let label = info.hops.last().unwrap_or(&s.panes[s.active].host);
+                                                let name = if info.node.is_empty() || &info.node == label {
+                                                    label.clone()
+                                                } else {
+                                                    format!("{label} · {}", info.node)
+                                                };
+                                                s.summary = format!("{name}    {}", info.summary());
+                                            }
                                         }
                                         if info.error.is_empty() && s.stats.as_ref().is_some_and(|a| a.hops != info.hops || a.node != info.node) {
                                             s.revision = s.revision.wrapping_add(1);
@@ -1567,6 +1653,8 @@ fn main() {
                         wake,
                         paused: false,
                         hidden: false,
+                        brief: false,
+                        summary: String::new(),
                         visible: false,
                         details: false,
                         expanded_cards: Default::default(),

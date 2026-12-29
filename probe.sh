@@ -2,6 +2,7 @@
 export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/nvidia/bin:/usr/local/cuda/bin:/opt/rocm/bin:/opt/hyhal/bin:/opt/dtk/bin:/usr/local/Ascend/driver/tools:/usr/local/Ascend/driver/tools/npu-smi:/usr/local/neuware/bin:/usr/local/xpu/bin"
 if [ -n "${HOME:-}" ]; then PATH="$PATH:$HOME/.local/bin:$HOME/bin:$HOME/.docker/bin"; fi
 export LC_ALL=C
+brief=${FT_BRIEF:-0}
 limited() {
  # Bound the entire chain even when several vendor CLIs are installed.
  if command -v timeout >/dev/null; then
@@ -13,15 +14,28 @@ limited() {
 }
 deadline=$(( $(date +%s) + 12 ))
 echo "NODE|$(hostname 2>/dev/null || uname -n)"
+host_metrics(){
 if [ -r /proc/stat ]; then
- sample() { awk '/^cpu / {for(i=2;i<=9;i++)s+=$i;printf "%.0f %.0f",s,$5+$6;exit}' /proc/stat; }
- a=$(sample);sleep 0.4;b=$(sample)
- echo "$a $b" | awk '$3>$1{printf "CPU|%.2f\n",100*(1-($4-$2)/($3-$1))}'
- awk '/^cpu[0-9]/{n++}END{print "CORES|"n}' /proc/stat
- awk '{print "LOAD|"$1" "$2" "$3}' /proc/loadavg
- awk '/^MemTotal:/{t=$2}/^MemAvailable:/&&t{printf "RAM|%.4f|%.4f\n",(t-$2)/1048576,t/1048576}' /proc/meminfo
- grep -E '^(Cpus_allowed_list|Mems_allowed_list):' /proc/self/status
- for f in cpu.max memory.max; do [ ! -r "/sys/fs/cgroup/$f" ] || echo "$f $(cat /sys/fs/cgroup/$f)"; done
+ # Read only the aggregate on the first pass. The second pass supplies
+ # core count, load and memory in the same awk invocation.
+ IFS= read -r first < /proc/stat
+ sleep 0.4
+ awk -v first="$first" '
+ BEGIN{split(first,c); for(i=2;i<=9;i++)old+=c[i];idle=c[5]+c[6]}
+ /^cpu /{for(i=2;i<=9;i++)now+=$i; if(now>old)printf "CPU|%.2f\n",100*(1-($5+$6-idle)/(now-old))}
+ /^cpu[0-9]/{n++}
+ FILENAME=="/proc/loadavg"{print "LOAD|"$1" "$2" "$3}
+ /^MemTotal:/{t=$2}
+ /^MemAvailable:/&&t{printf "RAM|%.4f|%.4f\n",(t-$2)/1048576,t/1048576}
+ END{print "CORES|"n}' /proc/stat /proc/loadavg /proc/meminfo
+ if [ "$brief" != 1 ]; then
+  grep -E '^(Cpus_allowed_list|Mems_allowed_list):' /proc/self/status
+  for f in cpu.max memory.max; do
+   if [ -r "/sys/fs/cgroup/$f" ]; then
+    IFS= read -r value <"/sys/fs/cgroup/$f" && echo "$f $value"
+   fi
+  done
+ fi
 elif [ "$(uname)" = Darwin ]; then
  echo "CORES|$(sysctl -n hw.logicalcpu)"
  sysctl -n vm.loadavg | awk '{print "LOAD|"$2" "$3" "$4}'
@@ -30,6 +44,7 @@ elif [ "$(uname)" = Darwin ]; then
  /^PhysMem:/ {v=$2;g=v+0;if(v~/M/)g/=1024;if(v~/K/)g/=1048576;if(v~/T/)g*=1024}
  END{if(found)print "CPU|"cpu;if(g>0)print "RAM|"g"|"total/1073741824}'
 fi
+}
 # Only inspect PIDs reported by the drivers. Never transmit command lines or
 # raw cgroup paths. All PROC records use MiB and a vendor-scoped device key.
 devices(){
@@ -41,26 +56,35 @@ if command -v nvidia-smi >/dev/null; then
   limited nvidia-smi --query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits |
   awk -F ', *' 'NF==6 && $1~/^[0-9]+$/{ok=1;print "GPU|"$1"|"$2"|"$3"|"$4"|"$5"|"$6"|||"} END{if(!ok)print "ERR|nvidia-smi"}'
  fi
- limited nvidia-smi --query-compute-apps=gpu_uuid,pid,used_gpu_memory --format=csv,noheader,nounits 2>/dev/null |
- awk -F ', *' '$2~/^[0-9]+$/ && NF==3{print "APP|"$1"|"$2"|"$3"|0"}'
+ if [ "$brief" != 1 ]; then
+  limited nvidia-smi --query-compute-apps=gpu_uuid,pid,used_gpu_memory --format=csv,noheader,nounits 2>/dev/null |
+  awk -F ', *' '$2~/^[0-9]+$/ && NF==3{print "APP|"$1"|"$2"|"$3"|0"}'
+ fi
 fi
-readnum(){ if [ -r "$1" ];then awk -v n="$2" '{print $1/n}' "$1";fi; }
 amd=0
 dcu=0
 for d in /sys/class/drm/card[0-9]*/device; do
  [ -r "$d/vendor" ] && [ -r "$d/gpu_busy_percent" ] || continue
  idx=${d%/device}; idx=${idx##*card}
  case "$idx" in ''|*[!0-9]*) continue;; esac
- case "$(cat "$d/vendor")" in
+ vendor_id=; IFS= read -r vendor_id <"$d/vendor" || [ -n "$vendor_id" ] || continue
+ case "$vendor_id" in
   0x1002) amd=1; prefix=AMD; label=AMD;;
   0x1d94) dcu=1; prefix=DCU; label='海光 DCU';;
   *) continue;;
  esac
- model=$(cat "$d/product_name" 2>/dev/null || cat "$d/device")
+ # Keep the reads in this shell. The downstream awk converts all cards.
+ model=; used=; capacity=; watt=; cap=; temp=
+ IFS= read -r model 2>/dev/null <"$d/product_name" || [ -n "$model" ] || IFS= read -r model 2>/dev/null <"$d/device" || :
+ busy=; IFS= read -r busy <"$d/gpu_busy_percent" || [ -n "$busy" ] || continue
  set -- "$d"/hwmon/hwmon*; hw=$1
- watt=$(readnum "$hw/power1_average" 1000000)
- [ -n "$watt" ] || watt=$(readnum "$hw/power1_input" 1000000)
- echo "GPU|$idx|$prefix-$idx|$label $model|$(cat "$d/gpu_busy_percent")|$(readnum "$d/mem_info_vram_used" 1048576)|$(readnum "$d/mem_info_vram_total" 1048576)|$watt|$(readnum "$hw/power1_cap" 1000000)|$(readnum "$hw/temp1_input" 1000)"
+ IFS= read -r used 2>/dev/null <"$d/mem_info_vram_used" || :
+ IFS= read -r capacity 2>/dev/null <"$d/mem_info_vram_total" || :
+ IFS= read -r watt 2>/dev/null <"$hw/power1_average" || [ -n "$watt" ] || IFS= read -r watt 2>/dev/null <"$hw/power1_input" || :
+ IFS= read -r cap 2>/dev/null <"$hw/power1_cap" || :
+ IFS= read -r temp 2>/dev/null <"$hw/temp1_input" || :
+ printf '%s\n' "DRM|$idx|$prefix-$idx|$label $model|$busy|$used|$capacity|$watt|$cap|$temp"
+ [ "$brief" != 1 ] || continue
  for r in "$d"/drm/renderD[0-9]*;do
   [ -e "$r" ] && echo "RENDER|${r##*renderD}|$prefix-$idx"
  done
@@ -68,7 +92,7 @@ done
 vendor(){
  kind=$1; shift
  command -v "$1" >/dev/null || return 0
- limited "$@" | awk -v k="$kind" '
+ limited "$@" | awk -v brief="$brief" -v k="$kind" '
  function trim(s){sub(/^ +/,"",s);sub(/ +$/,"",s);return s}
  function record(id,p,m,part){
   if(id~/^[0-9]+$/ && p~/^[0-9]+$/)print "APP|"k"-"id"|"p"|"m"|"part
@@ -79,6 +103,7 @@ vendor(){
   low=tolower($0)
   if(k!="AMD" && (low~/process(es| id| name| memory)/ || low~/pid.*(memory|command|usage)/)) proc=1
   if(!proc){print "ACC|"k"|"$0; next}
+  if(brief==1)next
   if(k=="NPU"){
    split($0,col,/[|]/);split(trim(col[2]),id,/ +/);m=trim(col[5]);sub(/ *M[i]?B$/,"",m)
    if(id[2]~/^[0-9]+$/)record(id[1],trim(col[3]),m,id[2])
@@ -99,6 +124,7 @@ vendor(){
 }
 # The plural GPU(s)/DCU(s) column is a count, never a card ordinal.
 smi_details(){
+ [ "$brief" != 1 ] || return 0
  limited "$2" --showpids details 2>/dev/null | awk -v k="$1" '
  /PID.*VRAM/{ok=($0~/[[:space:]](GPU|DCU)[[:space:]]/); next}
  ok && $1~/^[0-9]+$/ && $3~/^[0-9]+$/ && $4~/^[0-9]+$/ {
@@ -108,7 +134,8 @@ smi_details(){
 if [ "$amd" = 0 ]; then
  if command -v amd-smi >/dev/null; then
   vendor AMD amd-smi metric
-  limited amd-smi process 2>/dev/null | awk '
+  if [ "$brief" != 1 ]; then
+   limited amd-smi process 2>/dev/null | awk '
     $1=="GPU:"{id=$2;p=""}
     $1=="PID:"{p=$2}
     $1=="VRAM_MEM:" && id~/^[0-9]+$/ && p~/^[0-9]+$/ {
@@ -116,6 +143,7 @@ if [ "$amd" = 0 ]; then
      if(u=="GB"||u=="GIB")v*=1024;else if(u=="KB"||u=="KIB")v/=1024;else if(u=="B")v/=1048576;else if(u!="MB"&&u!="MIB")v="-"
      print "APP|AMD-"id"|"p"|"v"|0"
     }'
+  fi
  elif command -v rocm-smi >/dev/null;then
   vendor AMD rocm-smi --showuse --showmeminfo vram --showtemp --showpower
   smi_details AMD rocm-smi
@@ -127,7 +155,7 @@ if [ "$dcu" = 0 ] && command -v hy-smi >/dev/null;then
 fi
 # KFD reports per-process, per-GPU bytes. Resolve gpu_id via render minor
 # or PCI address; never assume a topology node number is a device ordinal.
-if [ -d /sys/class/kfd/kfd/proc ];then
+if [ "$brief" != 1 ] && [ -d /sys/class/kfd/kfd/proc ];then
  for spec in "DCU:$dcu:hy-smi" "AMD:$amd:rocm-smi";do
   tool=${spec##*:}
   case "$spec" in *:0:*) command -v "$tool" >/dev/null || continue;; *) continue;; esac
@@ -161,11 +189,17 @@ else vendor XPU xpu-smi; fi
 vendor MLU cnmon
 }
 cards(){
-devices | awk -F "[|]" '
+devices | awk -v brief="$brief" -F "[|]" '
+ function scaled(v,unit){return v ~ /^-?[0-9]+$/ ? v/unit : ""}
+ $1=="DRM"{
+  print "GPU|"$2"|"$3"|"$4"|"$5"|"scaled($6,1048576)"|"scaled($7,1048576)"|"scaled($8,1000000)"|"scaled($9,1000000)"|"scaled($10,1000)
+  next
+ }
  $1=="BUS"{bus[$2]=$3;next}
  $1=="RENDER"{render[$2]=$3;next}
  $1=="NODEMAP"{dev[$2]=render[$3];if(!dev[$2] && $4!="")dev[$2]=bus[$4];next}
  $1=="APP" || $1=="KFD"{
+  if(brief==1)next
   p=$3; if(p!~/^[0-9]+$/ || p+0<1 || NF!=5)next
   key=$2;m=$4;part=$5;src="smi"
   if($1=="KFD"){
@@ -199,6 +233,7 @@ containers(){
   echo "ENGINE|$engine"
   [ -n "$list" ] || return 0
   printf '%s\n' "$list" | awk -v e="$engine" -F '|' 'NF==3{print "BOX|"e"|"$1"|"$2"|"tolower($3)}'
+  [ "$brief" != 1 ] || return 0
   printf '%s\n' "$list" | grep -qi '|running$' || return 0
   if [ "$engine" = docker ];then fmt='{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}|{{.MemPerc}}'
   else fmt='{{.Name}}|{{.CPU}}|{{.MemUsage}}|{{.MemPerc}}';fi
@@ -212,20 +247,22 @@ containers(){
   esac
  fi
 }
-# Isolate output streams (including long process tables) before merging.
-# Restricted, read-only nodes still work without temporary storage.
-umask 077
-work=$(mktemp -d "${TMPDIR:-/tmp}/flux-probe.XXXXXXXX" 2>/dev/null) || work=
-if [ -n "$work" ]; then
- trap 'rm -f "$work/docker" "$work/podman"; rmdir "$work"' EXIT
- containers docker >"$work/docker" & docker_job=$!
- containers podman >"$work/podman" & podman_job=$!
- cards
- wait "$docker_job"; wait "$podman_job"
- cat "$work/docker" "$work/podman"
-else
- cards
- (containers docker)
- (containers podman)
-fi
+# Each substitution buffers just one small result in its own pipe. The
+# remaining collectors stream to fd 3, keeping each table contiguous without
+# temporary files. CPU sampling overlaps both engines and the driver queries.
+parallel(){
+ result=$(
+  "$1" &
+  shift
+  "$@" >&3
+  wait
+ )
+ [ -z "$result" ] || printf '%s\n' "$result"
+}
+docker_metrics(){ containers docker; }
+podman_metrics(){ containers podman; }
+set -- cards
+if command -v docker >/dev/null; then set -- parallel docker_metrics "$@"; fi
+if command -v podman >/dev/null; then set -- parallel podman_metrics "$@"; fi
+parallel host_metrics "$@" 3>&1
 exit 0

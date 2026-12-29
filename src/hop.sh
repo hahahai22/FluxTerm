@@ -69,7 +69,8 @@ if ! alias ssh >/dev/null 2>&1 && ! typeset -f ssh >/dev/null 2>&1; then
  eval "ssh() { command sh \"\$FT_HOP_DIR/hook\" client \"\$@\"; }"
 fi
 RC
-signal_change
+# The root session already starts a feed. Only nested SSH needs a wakeup.
+[ "${#1}" -eq 20 ] || signal_change
 case "${shell##*/}" in
  bash)
   cat > "$dir/bashrc" <<\RC

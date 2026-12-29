@@ -31,3 +31,12 @@ grep -E '^BOX\|docker\|[0-9]{64}\|inference\|running$' "$d/out"
 grep -Fx 'ERR|docker stats' "$d/out"
 grep -Fx 'ERR|podman timeout' "$d/out"
 test -z "$(find "$d" -name 'flux-probe.*' -print)"
+# Summary still reports model, occupancy and container inventory. Driver
+# process detail and costly per-container stats must never be invoked.
+printf '#!/bin/sh\nexit 0\n' > "$d/.local/bin/podman"
+sed -i '/case "\$1" in/a\ --query-compute-apps=*) touch "$HOME/unwanted";;' "$d/.local/bin/nvidia-smi"
+sed -i 's/stats) exit/stats) touch "$HOME\/unwanted"; exit/' "$d/.local/bin/docker"
+PATH="$d/.local/bin:/bin:/usr/bin" FT_BRIEF=1 sh probe.sh >"$d/brief"
+grep -Fx 'GPU|0|gpu-x|H100|50|1024|81920|||' "$d/brief"
+grep -E '^BOX\|docker\|[0-9]{64}\|inference\|running$' "$d/brief"
+test ! -e "$d/unwanted"

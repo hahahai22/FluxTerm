@@ -1,0 +1,51 @@
+#[cfg(test)]
+mod profile_core {
+    use super::*;
+    use std::hint::black_box;
+    #[test]
+    fn profile_work() {
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", "read line"]);
+        let mut pane = Session::spawn("bench", cmd, tokio::sync::mpsc::channel(1).0, None, None).unwrap();
+        pane.resize(220, 60);
+        let mut parser: Processor = Processor::new();
+        let frame = "GPU 01 matmul 4096x4096 | 算子耗时 35.44 us | 95% busy\r\n".repeat(60);
+        parser.advance(&mut *pane.term.lock(), frame.as_bytes());
+        assert_eq!(pane.changed_rows(true).len(), 60);
+        measure_metric("snapshot_60x220", 500, || {
+            black_box(pane.changed_rows(true));
+        });
+        measure_metric("idle_check", 30000, || {
+            black_box(pane.changed_rows(false));
+        });
+        measure_metric("stream_60_lines", 400, || {
+            parser.advance(&mut *pane.term.lock(), black_box(frame.as_bytes()));
+            pane.dirty.store(1, Ordering::Release);
+            pane.poll_visible(true);
+            black_box(pane.changed_rows(false));
+        });
+        pane.dirty.store(1, Ordering::Release);
+        measure_metric("hidden_tab_check", 100000, || {
+            black_box(pane.poll_visible(false));
+            black_box(pane.take_route_change());
+        });
+        pane.send("done\r");
+        let mut log = String::new();
+        for k in 0..8 {
+            log.push_str(&format!("GPU|{k}|gpu-{k}|H100|75|65536|81920|400|700|54\n"));
+        }
+        for i in 1..=512 {
+            log.push_str(&format!("BOX|docker|{i:064x}|run-{i}|running\n"));
+            log.push_str(&format!("CTR|docker|run-{i}|55%|1 GiB / 2 GiB|50%\n"));
+            for k in 0..8 {
+                log.push_str(&format!("PROC|gpu-{k}|{i}|128|{i:064x}|kernel|0|smi\n"));
+            }
+        }
+        let snapshot = monitor::Snapshot::parse(&log);
+        assert_eq!(snapshot.containers.len(), 512);
+        assert_eq!(snapshot.devices[0].owners.len(), 512);
+        measure_metric("parse_8gpu_512containers_4096records", 10, || {
+            black_box(monitor::Snapshot::parse(black_box(&log)));
+        });
+    }
+}

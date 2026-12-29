@@ -1,7 +1,7 @@
 //! One cancellable sampler per visible host. Keep only its latest values.
 use crate::ssh::{Endpoint, Link};
 use anyhow::{Result, ensure};
-use std::{process::Stdio, time::Duration};
+use std::{collections::HashMap, process::Stdio, time::Duration};
 use tokio::{io::AsyncWriteExt, process::Command, sync::mpsc, task::JoinHandle, time};
 
 pub type Wake = mpsc::Sender<()>;
@@ -183,8 +183,26 @@ fn memory(n: Option<f64>, d: Option<f64>) -> String {
     format!("{} / {}", value(n, "", 1), value(d, " GiB", 1))
 }
 impl Snapshot {
+    pub fn summary(&self) -> String {
+        let peak = self.gpus.iter().filter_map(|row| number(&row[1])).reduce(f64::max);
+        let mut text = format!("CPU {}    内存 {}", self.cpu, self.ram);
+        if !self.gpus.is_empty() {
+            text.push_str(&format!("    {} 卡峰值 {}    显存 {}", self.gpus.len(), value(peak, "%", 0), self.total));
+        }
+        if !self.engines.is_empty() {
+            let running = self.containers.iter().filter(|c| c.status == "running").count();
+            text.push_str(&format!("    容器 {running}/{}", self.containers.len()));
+        }
+        if !self.warnings.is_empty() {
+            text.push_str("    部分缺失");
+        }
+        text
+    }
     pub fn parse(log: &str) -> Self {
-        let log = crate::accelerators::normalize(log);
+        // Native GPU/proc records can be read directly, without copying the
+        // whole sample. Only vendor text records need conversion.
+        let normalized = log.contains("ACC|").then(|| crate::accelerators::normalize(log));
+        let log = normalized.as_deref().unwrap_or(log);
         let mut a = Self::default();
         let mut watts = Some(0.);
         let mut cpu = "—".to_string();
@@ -193,8 +211,17 @@ impl Snapshot {
         let mut used = Some(0.);
         let mut total = Some(0.);
 
+        let mut by_name = HashMap::<(&str, &str), usize>::new();
+        let mut parts = Vec::<&str>::with_capacity(11);
         for l in log.lines() {
-            let parts: Vec<_> = l.split('|').map(str::trim).collect();
+            // The ownership pass handles these once the device list is known.
+            if l.starts_with("PROC|") {
+                continue;
+            }
+            parts.clear();
+            // The longest valid record has ten fields. Keep one extra to
+            // reject malformed records without growing the scratch buffer.
+            parts.extend(l.split('|').take(11).map(str::trim));
             match parts.as_slice() {
                 ["NODE", v] => a.node = v.chars().filter(|c| !c.is_control()).take(160).collect(),
                 ["HOP", v] if a.hops.len() < 16 && v.len() <= 255 && !v.is_empty()
@@ -203,8 +230,8 @@ impl Snapshot {
                 }
                 ["ENGINE", v] => a.engines.push(v.to_string()),
                 ["CPU", x] => cpu = value(number(x), "%", 1),
-                ["CORES", x] => cores = x,
-                ["LOAD", x] => load = x,
+                ["CORES", x] => cores = *x,
+                ["LOAD", x] => load = *x,
                 ["RAM", x, y] => {
                     let (n, d) = (number(x), number(y));
                     a.capacity = memory(n, d);
@@ -249,6 +276,7 @@ impl Snapshot {
                 }
                 ["PROC", ..] => {}
                 ["BOX", e, id, n, status] if valid_container(e, n) && valid_id(id) => {
+                    by_name.entry((*e, *n)).or_insert(a.containers.len());
                     a.containers.push(Container {
                         id: id.to_string(),
                         engine: e.to_string(),
@@ -260,22 +288,22 @@ impl Snapshot {
                         vram: "—".into(),
                     })
                 }
-                ["RUN", e, n, status] if valid_container(e, n) => a.containers.push(Container {
-                    id: String::new(),
-                    vram: "—".into(),
-                    engine: e.to_string(),
-                    name: n.to_string(),
-                    status: status.to_string(),
-                    usage: "CPU —".into(),
-                    mem: "内存 —".into(),
-                    percent: "—".into(),
-                }),
+                ["RUN", e, n, status] if valid_container(e, n) => {
+                    by_name.entry((*e, *n)).or_insert(a.containers.len());
+                    a.containers.push(Container {
+                        id: String::new(),
+                        vram: "—".into(),
+                        engine: e.to_string(),
+                        name: n.to_string(),
+                        status: status.to_string(),
+                        usage: "CPU —".into(),
+                        mem: "内存 —".into(),
+                        percent: "—".into(),
+                    })
+                }
                 ["CTR", e, n, cpu, mem, percent] => {
-                    if let Some(c) = a
-                        .containers
-                        .iter_mut()
-                        .find(|c| c.engine == *e && c.name == *n)
-                    {
+                    if let Some(&index) = by_name.get(&(*e, *n)) {
+                        let c = &mut a.containers[index];
                         c.usage = format!("CPU {}", value(number(cpu), "%", 1));
                         c.mem = format!("内存 {}", mem.split('/').next().unwrap_or("—").trim());
                         c.percent = value(number(percent), "%", 0);
@@ -293,7 +321,8 @@ impl Snapshot {
                 _ => (),
             }
         }
-        crate::ownership::attach(&mut a, &log);
+        drop(by_name);
+        crate::ownership::attach(&mut a, log);
         a.containers.sort_by_key(|c| c.status != "running");
         a.cpu = cpu;
         a.cores = format!("{cores} 逻辑核");
@@ -316,9 +345,12 @@ pub async fn sample_via(host: &str, link: Option<&Link>) -> Result<Snapshot> {
     sample_tracked(host, link, None).await
 }
 pub async fn sample_tracked(host: &str, link: Option<&Link>, tracking: Option<&str>) -> Result<Snapshot> {
+    sample_mode(host, link, tracking, false).await
+}
+async fn sample_mode(host: &str, link: Option<&Link>, tracking: Option<&str>, brief: bool) -> Result<Snapshot> {
     #[cfg(windows)]
     if host == "local" {
-        return crate::windows::probe().await;
+        return crate::windows::probe(brief).await;
     }
     let dest = Endpoint::parse(host)?;
     if let Some(key) = tracking {
@@ -371,6 +403,8 @@ pub async fn sample_tracked(host: &str, link: Option<&Link>, tracking: Option<&s
         if tracking.is_some() {
             input.write_all(include_bytes!("route.sh")).await?;
         }
+        // This assignment travels with the script through each SSH hop.
+        input.write_all(if brief { b"FT_BRIEF=1\n" } else { b"FT_BRIEF=0\n" }).await?;
         input.write_all(include_bytes!("../probe.sh")).await
     };
     let (sent, result) = tokio::join!(write, child.wait_with_output());
@@ -408,11 +442,15 @@ impl Feed {
         host: String,
         link: Option<Link>,
         tracking: Option<String>,
+        brief: bool,
         wake: Wake,
         rt: &tokio::runtime::Handle,
     ) -> Self {
         let (tx, rx) = mpsc::channel(1);
         let task = rt.spawn(async move {
+            // A tab or SSH route switch drops the old feed immediately.
+            // Let rapid changes settle before spawning the first probe.
+            time::sleep(Duration::from_millis(100)).await;
             let mut misses = 0u32;
             loop {
                 if let Some(l) = &link {
@@ -431,7 +469,7 @@ impl Feed {
                     }
                 }
                 let s =
-                    match time::timeout(Duration::from_secs(20), sample_tracked(&host, link.as_ref(), tracking.as_deref()))
+                    match time::timeout(Duration::from_secs(20), sample_mode(&host, link.as_ref(), tracking.as_deref(), brief))
                         .await
                     {
                         Ok(Ok(s)) => s,
@@ -461,6 +499,22 @@ impl Feed {
 mod tests {
     use super::*;
     #[test]
+    fn stats_are_scoped_by_engine_and_preserve_first_match() {
+        let id = "a".repeat(64);
+        let s = Snapshot::parse(&format!(
+            "BOX|docker|{id}|serve|running\n\
+             RUN|podman|serve|running\n\
+             RUN|docker|serve|running\n\
+             CTR|podman|serve|81%|5GiB / 6GiB|83%\n\
+             CTR|docker|serve|23%|2GiB / 8GiB|25%\n\
+             CTR|docker|missing|90%|3GiB / 6GiB|50%"
+        ));
+        assert_eq!(s.containers.len(), 3);
+        assert_eq!(s.containers[0].usage, "CPU 23.0%");
+        assert_eq!(s.containers[1].mem, "内存 5GiB");
+        assert_eq!(s.containers[2].usage, "CPU —");
+    }
+    #[test]
     fn partial_results() {
         let s = Snapshot::parse("NODE|gpu-02\nERR|docker timeout\nGPU|0|gpu-0|H100|21|256|4096|||");
         assert_eq!(s.gpus.len(), 1);
@@ -474,6 +528,7 @@ mod tests {
         let s = Snapshot::parse(
             "CPU|0\nRAM|24|64\nGPU|0|u|H100|92|40960|81920|532|700|61\nGPU|1|v|H100|0|0|81920|N/A|N/A|44\nRUN|docker|serve|Up\nCTR|docker|serve|232.1%|24GiB / 32GiB|75%",
         );
+        assert!(s.summary().contains("2 卡峰值 92%"));
         assert_eq!(s.gpus[0][2], "50%");
         assert_eq!(s.gpus[1][3], "—");
         assert!(s.power.ends_with("—"));

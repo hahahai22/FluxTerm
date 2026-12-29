@@ -13,12 +13,14 @@ if (Get-Command nvidia-smi.exe -CommandType Application -ErrorAction SilentlyCon
   nvidia-smi.exe --query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,power.draw,power.limit,temperature.gpu --format=csv,noheader,nounits | ForEach-Object {
     "GPU|$($_ -replace ',\s*','|')"
   }
+  if ($env:FT_BRIEF -ne "1") {
   nvidia-smi.exe --query-compute-apps=gpu_uuid,pid,used_gpu_memory --format=csv,noheader,nounits | ForEach-Object {
     $fields = $_ -split ',\s*'
     if ($fields.Length -eq 3 -and $fields[1] -match '^[0-9]+$') {
       $procName = (Get-Process -Id $fields[1] -ErrorAction SilentlyContinue).ProcessName -replace '[|\r\n]',' '
       "PROC|$($fields[0])|$($fields[1])|$($fields[2])|?|$procName|0|smi"
     }
+  }
   }
 }
 foreach ($engine in 'docker','podman'){
@@ -29,7 +31,7 @@ foreach ($engine in 'docker','podman'){
     if ($LASTEXITCODE -ne 0) {throw 'ps failed'}
     "ENGINE|$engine"
     foreach($item in $items) {"BOX|$engine|$item"}
-    if ($items -match '\|running$') {
+    if ($env:FT_BRIEF -ne "1" -and $items -match '\|running$') {
       $fmt = if ($engine -eq 'docker') {'{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}|{{.MemPerc}}'} else {'{{.Name}}|{{.CPU}}|{{.MemUsage}}|{{.MemPerc}}'}
       & $exe.Source stats --no-stream --format $fmt | ForEach-Object {"CTR|$engine|$_"}
     }
