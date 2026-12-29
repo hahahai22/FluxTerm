@@ -8,6 +8,35 @@ sleep 1
 export HOME="$RUNNER_TEMP/flux-home"
 mkdir -p "$HOME/.ssh"
 printf 'Host gpu-01\n  HostName 192.0.2.11\nHost gpu-02\n  HostName 192.0.2.12\n' > "$HOME/.ssh/config"
+# Reproducible demo on a disposable Linux runner only. Read the live Docker
+# processes and the test NPU driver already set up by demo.sh.
+if [[ "${FT_DEMO:-}" == 1 ]]; then
+  FT_DEMO_CLI=$(command -v npu-smi)
+  export FT_DEMO_CLI
+fi
+cat >"$HOME/devices.py" <<'PY'
+import os, subprocess
+from collections import defaultdict
+
+def output(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+names = dict(line.split(None,1) for line in output("docker","top","fluxterm-demo","-eo","pid,comm").splitlines()[1:])
+print("\033[94mINFO\033[0m   Accelerator process inspection    \033[90m/ demo driver\033[0m")
+print("\033[94mINFO\033[0m   docker   \033[92mfluxterm-demo\033[0m\n")
+print("\033[90mDEVICE     PID       PROCESS          VRAM\033[0m")
+summary=defaultdict(int)
+for line in output(os.environ['FT_DEMO_CLI'],'info').splitlines():
+    f=[x.strip() for x in line.strip(' |').split('|')]
+    if len(f)!=4 or f[1] not in names:continue
+    card,pid,_,m=f
+    card=card.split()[0]
+    size=int(m.split()[0])
+    summary[card]+=size
+    print(f"\033[94mNPU {card}\033[0m      {pid:<10}{names[pid]:<16}\033[92m{size/1024:5.1f} GiB\033[0m")
+if summary:
+    print(f"\n\033[92m✓\033[0m  {len(summary)} devices   ·   {len(names)} processes   ·   {sum(summary.values())/1024:.1f} GiB\n")
+PY
 export PS1='fluxterm $ '
 "$BIN" > /tmp/fluxterm.log 2>&1 &
 pid=$!
@@ -24,6 +53,12 @@ for i in {1..5}; do
     if [[ "${FT_DEMO:-}" = 1 ]]; then
       sleep 4
       win=$(xdotool getactivewindow)
+      xdotool type --delay 7 'cd "$HOME"; clear'
+      xdotool key Return
+      sleep .4
+      xdotool type --delay 8 'python3 devices.py'
+      xdotool key Return
+      sleep 1
       xdotool type --delay 8 'docker top fluxterm-demo -eo pid,comm'
       xdotool key Return
       sleep 1
@@ -34,6 +69,11 @@ for i in {1..5}; do
       xdotool mousemove 25 25
       sleep 2
       import -window root /tmp/TwoCards.png
+      xdotool key ctrl+shift+k
+      sleep .6
+      import -window root /tmp/Quick.png
+      xdotool key Escape
+      sleep .5
       xdotool key ctrl+shift+y
       xdotool mousemove 25 25
       sleep 1

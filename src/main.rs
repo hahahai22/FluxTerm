@@ -198,6 +198,7 @@ impl Desk {
         (size, size * 7.84 / 13., (size * 19. / 13.).round())
     }
     fn open_ssh(&mut self, cx: &mut Context<Self>) {
+        if self.overlay == Overlay::Find { self.close_dialog(cx); }
         self.ime.clear();
         self.error.clear();
         self.rename = None;
@@ -556,8 +557,8 @@ impl Desk {
                 "k" => self.open_quick(cx),
                 "f" => self.open_find(cx),
                 "d" => self.split_active(),
-                "[" | "bracketleft" => self.select((i+self.panes.len()-1)%self.panes.len()),
-                "]" | "bracketright" => self.select((i+1)%self.panes.len()),
+                "[" | "{" | "bracketleft" | "braceleft" => self.select((i+self.panes.len()-1)%self.panes.len()),
+                "]" | "}" | "bracketright" | "braceright" => self.select((i+1)%self.panes.len()),
                 "s" => {
                     self.peer = if self.peer.is_some() || self.panes.len() < 2 {
                         None
@@ -819,6 +820,7 @@ impl Render for Desk {
         let x = (width - panel) / 2.;
         let limit = ((panel - 74.) / 7.84) as usize;
         let addr = self.entry.as_ref().map(|s| {
+            if self.overlay == Overlay::Insert { return self.insert_text(limit); }
             s.chars()
                 .skip(s.chars().count().saturating_sub(limit))
                 .collect::<String>()
@@ -876,8 +878,7 @@ impl Render for Desk {
         } else {
             footer = footer.child(div().size(px(7.)).rounded_full().flex_none().bg(rgb(
                 if active.ended || !self.error.is_empty() {ui().danger}
-                else if active.host != "local" && !self.tab_data[self.active].ready {ui().warning}
-                else {ui().success})));
+                else {self.state(self.active).1})));
         }
         footer = footer.child(div().flex_1().min_w_0().truncate().child(status));
         if self.entry.is_none() && !compact {
@@ -995,8 +996,10 @@ impl Render for Desk {
                                         .p(px(10.))
                                         .bg(rgb(ui().bg))
                                         .rounded_md()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
+                                        .id("entry-text")
+                                        .max_h(px((height - 266.).clamp(48.,220.)))
+                                        .overflow_y_scroll()
+                                        .when(self.overlay != Overlay::Insert, |d| d.whitespace_nowrap())
                                         .when(self.replace_name && !s.is_empty(), |d| {
                                             d.bg(rgb(ui().active))
                                         })
@@ -1029,7 +1032,7 @@ impl Render for Desk {
                                             } else if self.error.is_empty() {
                                                 match self.overlay {
                                                     Overlay::Quick => "当前会话  ·  ".to_owned() + &self.title(self.active),
-                                                    Overlay::Insert => "仅填入单行文本，按回车确认填入；不会自动执行".to_owned(),
+                                                    Overlay::Insert => "请检查提示符。回车只填入单行文本，不自动执行".to_owned(),
                                                     _ => "例如  node-08  或  ssh -p 2222 dev@node-08".to_owned(),
                                                 }
                                             } else {

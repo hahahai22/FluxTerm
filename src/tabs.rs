@@ -138,7 +138,7 @@ impl Desk {
         self.tabs.scroll_to_item(to);
         cx.notify()
     }
-    fn state(&self, i: usize) -> (&'static str, u32) {
+    pub(super) fn state(&self, i: usize) -> (&'static str, u32) {
         let p = &self.panes[i];
         if p.ended {
             return ("已断开", ui().muted);
@@ -158,6 +158,7 @@ impl Desk {
         ("等待 SSH 登录", ui().warning)
     }
     pub(super) fn begin_rename(&mut self, i: usize, cx: &mut Context<Self>) {
+        if self.overlay == super::Overlay::Find { self.close_dialog(cx); }
         self.menu = None;
         self.ime.clear();
         self.error.clear();

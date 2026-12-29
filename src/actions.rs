@@ -63,6 +63,22 @@ impl Desk {
         self.hover_line = None;
         cx.notify()
     }
+    pub(super) fn insert_text(&self, columns: usize) -> String {
+        // Wrap by display width so the review includes the beginning of
+        // long lines too. Only the original single line goes to the PTY.
+        let mut preview = String::new();
+        let mut width = 0;
+        for ch in one_line(self.entry.as_deref().unwrap_or("")).chars() {
+            let cells = if ch.is_ascii() { 1 } else { 2 };
+            if width + cells > columns.max(2) {
+                preview.push('\n');
+                width = 0;
+            }
+            width += cells;
+            preview.push(ch);
+        }
+        preview
+    }
     pub(super) fn insert_preview(&mut self, cx: &mut Context<Self>) {
         let text = one_line(self.entry.as_deref().unwrap_or(""));
         self.close_dialog(cx);
