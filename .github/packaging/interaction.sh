@@ -18,11 +18,14 @@ xdotool key ctrl+shift+c
 sleep .4
 xclip -selection clipboard -o >/tmp/line
 sleep .6
-xdotool mousemove --window "$win" 186 95 keydown Alt_L mousedown 1
+xdotool mousemove --window "$win" 226 95
+xdotool keydown Control_L
+sleep .2
+xdotool mousedown 1
 sleep .3
-xdotool mousemove --window "$win" 235 120
+xdotool mousemove --window "$win" 275 120
 sleep .3
-xdotool mouseup 1 keyup Alt_L
+xdotool mouseup 1 keyup Control_L
 sleep .4
 import -window root /tmp/Block.png
 xdotool key ctrl+shift+c
@@ -34,4 +37,5 @@ import -window root /tmp/Reset.png
 cat /tmp/word /tmp/line /tmp/block
 grep -Fxq reduce_sum /tmp/word
 grep -Eq '^1 +matmul +18[.]42' /tmp/line
+test "$(sed 's/[[:space:]]*$//' /tmp/block)" = "$(printf '12.36\n18.42')"
 exit 0

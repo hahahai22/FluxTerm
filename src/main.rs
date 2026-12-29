@@ -1080,7 +1080,8 @@ impl Render for Desk {
                             (f32::from(e.position.x) - left) / cell,
                             (f32::from(e.position.y) - 58.) / line_h,
                             e.click_count as usize,
-                            e.modifiers.alt,
+                            e.modifiers.alt
+                                || (cfg!(target_os = "linux") && e.modifiers.control),
                         );
                         cx.notify()
                     }),
