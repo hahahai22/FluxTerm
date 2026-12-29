@@ -6,6 +6,9 @@ const MONO: &str = "Consolas";
 #[cfg(target_os = "linux")]
 const MONO: &str = "DejaVu Sans Mono";
 mod containers;
+mod actions;
+mod sidebar;
+use actions::Overlay;
 mod ime;
 mod tabs;
 mod theme;
@@ -171,7 +174,13 @@ struct Desk {
     summary: String,
     visible: bool,
     details: bool,
-    expanded_cards: std::collections::BTreeSet<String>,
+    expanded_cards: sidebar::CardState,
+    overlay: Overlay,
+    choice: usize,
+    matches: (usize, usize),
+    sidebar_width: f32,
+    resizing: bool,
+    hover_line: Option<usize>,
     manage: Option<String>,
     pending: Option<(fluxterm::monitor::Container, fluxterm::monitor::Action)>,
     busy: bool,
@@ -194,6 +203,8 @@ impl Desk {
         self.rename = None;
         self.menu = None;
         self.replace_name = false;
+        self.overlay = Overlay::Plain;
+        self.choice = 0;
         self.entry = Some(String::new());
         self.hosts = None;
         self.scan += 1;
@@ -217,6 +228,9 @@ impl Desk {
         cx.notify()
     }
     fn close_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.overlay == Overlay::Find { self.panes[self.active].clear_find(); }
+        self.overlay = Overlay::Plain;
+        self.choice = 0;
         self.rename = None;
         self.replace_name = false;
         self.entry = None;
@@ -234,6 +248,8 @@ impl Desk {
         }
         let active = self.active;
         let (next, peer) = after_close(active, self.peer, i, self.panes.len());
+        if self.overlay == Overlay::Find { self.close_dialog(cx); }
+        self.hover_line = None;
         self.panes.remove(i);
         self.tab_data.remove(i);
         self.active = next;
@@ -275,6 +291,9 @@ impl Desk {
     }
     fn select(&mut self, i: usize) {
         if self.active != i {
+            if self.overlay == Overlay::Find { self.panes[self.active].clear_find(); }
+            self.overlay = Overlay::Plain;
+            self.hover_line = None;
             self.expanded_cards.clear();
             self.manage = None;
             self.pending = None;
@@ -394,7 +413,7 @@ impl Desk {
             return;
         }
         if self.menu.is_some() {
-            self.menu = None;
+            self.tab_menu_key(key, cx);
             cx.stop_propagation();
             cx.notify();
             return;
@@ -439,15 +458,29 @@ impl Desk {
             self.close_dialog(cx);
             return;
         }
+        if self.entry.is_some() && self.overlay == Overlay::Quick && matches!(key, "up"|"down"|"enter") {
+            self.choose(key,cx); return;
+        }
+        if self.overlay == Overlay::Find && shortcut && key == "c" {
+            if let Some(text) = self.panes[self.active].selected() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text))
+            }
+            return;
+        }
+        if self.overlay == Overlay::Find && matches!(key,"enter"|"up"|"down") {
+            self.find_step(if key == "up" || m.shift { -1 } else { 1 }, cx); return;
+        }
+        if self.overlay == Overlay::Insert && key == "enter" {
+            self.insert_preview(cx); return;
+        }
         if let Some(mut s) = self.entry.take() {
             self.error.clear();
-            if self.rename.is_some() && shortcut && key == "a" {
+            if shortcut && key == "a" {
                 self.replace_name = true;
                 self.entry = Some(s);
                 return;
             }
-            if self.rename.is_some()
-                && self.replace_name
+            if self.replace_name
                 && (key == "backspace" || key == "delete" || (shortcut && key == "v"))
             {
                 s.clear();
@@ -458,6 +491,7 @@ impl Desk {
                     s.push_str(v.trim())
                 }
                 self.entry = Some(s);
+                self.edit_changed(cx);
                 return;
             }
             match key {
@@ -487,6 +521,7 @@ impl Desk {
                 }
             }
             self.entry = Some(s);
+            self.edit_changed(cx);
             return;
         }
         // On X11 a shifted symbol can already include Shift in the key name.
@@ -518,10 +553,11 @@ impl Desk {
                     self.refresh(i)
                 }
                 "t" => self.open_ssh(cx),
-                "d" => {
-                    let h = self.panes[i].host.clone();
-                    self.add(&h, true)
-                }
+                "k" => self.open_quick(cx),
+                "f" => self.open_find(cx),
+                "d" => self.split_active(),
+                "[" | "bracketleft" => self.select((i+self.panes.len()-1)%self.panes.len()),
+                "]" | "bracketright" => self.select((i+1)%self.panes.len()),
                 "s" => {
                     self.peer = if self.peer.is_some() || self.panes.len() < 2 {
                         None
@@ -616,477 +652,18 @@ fn small(s: impl Into<SharedString>) -> Div {
         .text_color(rgb(ui().muted))
         .child(s.into())
 }
-fn headline(title: String, sub: String) -> Div {
-    div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_between()
-        .mt(px(22.))
-        .mb(px(8.))
-        .text_size(px(14.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(ui().fg))
-        .child(title)
-        .child(small(sub).font_weight(FontWeight::NORMAL))
-}
-fn cells(values: &[String; 5], head: bool) -> Div {
-    let mut row = div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .h(px(32.))
-        .border_b_1()
-        .border_color(rgb(ui().border));
-    for (i, text) in values.iter().enumerate() {
-        let color = if head {
-            ui().muted
-        } else {
-            [ui().muted, ui().accent, ui().info, ui().fg, ui().fg][i]
-        };
-        row = row.child(
-            div()
-                .w(px([54., 72., 57., 72., 63.][i]))
-                .when(i != 0, |d| d.text_right())
-                .text_color(rgb(color))
-                .child(text.clone()),
-        )
-    }
-    row
-}
-fn process_panel(card: &fluxterm::ownership::Device) -> Div {
-    let mut d = div().flex_none().px_2().py_1().bg(rgb(ui().bg));
-    if card.owners.is_empty() {
-        return d.child(small("未取得进程记录 · 空闲或权限不足"));
-    }
-    for group in &card.owners {
-        d = d.child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .mt_1()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(ui().accent))
-                        .child(group.label.clone()),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(rgb(ui().info))
-                        .child(group.usage.clone()),
-                ),
-        );
-        for p in &group.processes {
-            d = d.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(small(format!("PID {}", p.pid)).w(px(84.)).flex_none())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(11.))
-                            .child(p.name.clone()),
-                    )
-                    .child(small(fluxterm::ownership::size(p.mib)).flex_none()),
-            );
-        }
-    }
-    d
-}
-fn measure(label: &str, description: &str, metric: &str) -> Div {
-    div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_between()
-        .h(px(34.))
-        .border_b_1()
-        .border_color(rgb(ui().border))
-        .child(div().w(px(50.)).child(label.to_owned()))
-        .child(small(description.to_owned()).flex_1().text_right())
-        .child(
-            div()
-                .w(px(66.))
-                .text_right()
-                .text_size(px(14.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(ui().accent))
-                .child(metric.to_owned()),
-        )
-}
-impl Desk {
-    fn host_list(&self, height: f32, cx: &mut Context<Self>) -> Div {
-        let mut section = div().mt_3();
-        let Some(h) = self.hosts.as_ref() else {
-            return section.child(small("正在读取 ~/.ssh/config…"));
-        };
-        let query = self
-            .entry
-            .as_deref()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let mut list = div()
-            .id("config-hosts")
-            .max_h(px((height - 340.).clamp(42., 240.)))
-            .overflow_y_scroll();
-        let mut count = 0;
-        for (i, alias) in h
-            .names
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| n.to_ascii_lowercase().contains(&query))
-            .take(101)
-        {
-            if count == 100 {
-                list = list.child(small("输入更多字符缩小范围"));
-                break;
-            }
-            count += 1;
-            let name = alias.clone();
-            list = list.child(
-                div()
-                    .id(("alias", i))
-                    .cursor_pointer()
-                    .rounded_md()
-                    .px_2()
-                    .py_1()
-                    .flex()
-                    .justify_between()
-                    .hover(|d| d.bg(rgb(ui().hover)))
-                    .child(div().truncate().child(name.clone()))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(rgb(ui().accent))
-                            .child("连接 ↗"),
-                    )
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.ime.clear();
-                        s.entry = Some(name.clone());
-                        s.submit_entry();
-                        cx.notify()
-                    })),
-            );
-        }
-        section = section.child(small(format!("~/.ssh/config  ·  {} 台主机", h.names.len())));
-        if !h.warning.is_empty() {
-            section = section.child(small(h.warning.clone()))
-        }
-        if count == 0 && h.warning.is_empty() {
-            section = section.child(small("没有匹配的 Host，可直接输入地址连接"))
-        }
-        section.child(list)
-    }
-    fn sidebar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        let host = self.panes[self.active].host.clone();
-        let ended = self.panes[self.active].ended;
-        let hops = self.stats.as_ref().map_or(&[][..], |a| a.hops.as_slice());
-        let label = if ended {
-            "会话结束"
-        } else if self.paused || !self.visible {
-            "已暂停"
-        } else if self.stats.is_none() && host != "local" {
-            if self.tab_data[self.active].ready || cfg!(windows) { "采集中" } else { "等待登录" }
-        } else if self.stats.as_ref().is_some_and(|s| !s.error.is_empty()) {
-            "重试中"
-        } else {
-            "10 s"
-        };
-        let mut side = div()
-            .id("stats")
-            .w(px(width))
-            .flex_none()
-            .overflow_y_scroll()
-            .px(px(15.))
-            .pb_4()
-            .bg(rgb(ui().panel))
-            .text_size(px(12.))
-            .line_height(px(20.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .h(px(52.))
-                    .flex_none()
-                    .border_b_1()
-                    .border_color(rgb(ui().border))
-                    .child(
-                        div()
-                            .flex_1()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(ui().accent))
-                            .child(if let Some(last) = hops.last() {
-                                let node = &self.stats.as_ref().unwrap().node;
-                                if node.is_empty() || last == node { last.clone() } else { format!("{last} · {node}") }
-                            } else if host == "local" {
-                                "local · 本机".to_string()
-                            } else if let Some(a) = self.stats.as_ref().filter(|a| !a.node.is_empty() && a.node != host) {
-                                format!("{host} · {}", a.node)
-                            } else {
-                                host.clone()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("compact")
-                            .cursor_pointer()
-                            .px_2()
-                            .text_color(rgb(ui().accent))
-                            .hover(|d| d.bg(rgb(ui().hover)))
-                            .child("精简")
-                            .on_click(cx.listener(|s, _, _, cx| s.set_brief(true, cx))),
-                    )
-                    .child(small(label))
-                    .child(
-                        div()
-                            .id("pause")
-                            .cursor_pointer()
-                            .px_3()
-                            .text_color(rgb(ui().muted))
-                            .child(if self.paused { "▶" } else { "Ⅱ" })
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.paused = !s.paused;
-                                s.refresh(s.active);
-                                cx.notify()
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("retry")
-                            .cursor_pointer()
-                            .text_size(px(16.))
-                            .text_color(rgb(ui().muted))
-                            .child("↻")
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.retry();
-                                cx.notify()
-                            })),
-                    ),
-            );
-        if ended {
-            return side.child("会话已结束 · 点击 ↻ 重连");
-        }
-        let Some(a) = &self.stats else {
-            return side.child(
-                small(if self.paused || !self.visible {
-                    "监控已暂停"
-                } else if host == "local" || self.tab_data[self.active].ready || cfg!(windows) {
-                    "正在采集…"
-                } else {
-                    "请在终端完成登录和主机指纹确认。"
-                })
-                .mt_3(),
-            );
-        };
-        if !hops.is_empty() {
-            let route = std::iter::once(host.as_str()).chain(hops.iter().map(String::as_str))
-                .collect::<Vec<_>>().join("  ›  ");
-            side = side.child(div().mt_2().text_size(px(11.)).text_color(rgb(ui().info)).child(route));
-        }
-        if !a.error.is_empty() {
-            side = side.child(div().mt_3().text_color(rgb(ui().warning))
-                .child(a.error.clone()));
-            if a.node.is_empty() {
-                return side.child(small("将自动重试，也可点 ↻ 刷新"));
-            }
-            side = side.child(small("以下是上次成功的数据 · 暂停容器操作"));
-        }
-        for warning in &a.warnings {
-            side = side.child(div().mt_2().text_color(rgb(ui().warning)).child(warning.clone()));
-        }
-        if host == "local" && hops.is_empty() && a.gpus.is_empty() && a.engines.is_empty() {
-            side = side.child(div().id("monitor-ssh").cursor_pointer().mt_2()
-                .text_color(rgb(ui().accent)).child("正在监控本机 · 新建 SSH 监控会话 ↗")
-                .on_click(cx.listener(|s, _, _, cx| s.open_ssh(cx))));
-        }
-        let family = |name: &str| {
-            if name.starts_with("昇腾") {
-                "NPU"
-            } else if name.starts_with("海光") {
-                "DCU"
-            } else if name.starts_with("昆仑芯") {
-                "XPU"
-            } else if name.starts_with("寒武纪") {
-                "MLU"
-            } else {
-                "GPU"
-            }
-        };
-        let category =
-            if a.models.is_empty() || a.models.iter().any(|m| family(m) != family(&a.models[0])) {
-                "加速卡"
-            } else {
-                family(&a.models[0])
-            };
-        side = side.child(headline(
-            format!("{category} · {}", a.gpus.len()),
-            a.power.clone(),
-        ));
-        if !a.gpus.is_empty() {
-            let mut groups = Vec::new();
-            for model in &a.models {
-                if groups.contains(&model) {
-                    continue;
-                }
-                groups.push(model);
-                side = side.child(small(model.clone()).mt_1()).child(cells(
-                    &[
-                        "卡号",
-                        if family(model) == "NPU" {
-                            "AICore"
-                        } else {
-                            "利用率"
-                        },
-                        "显存",
-                        "功耗",
-                        "温度",
-                    ]
-                    .map(String::from),
-                    true,
-                ));
-                for (i, (name, g)) in a.models.iter().zip(&a.gpus).enumerate() {
-                    if name != model {
-                        continue;
-                    }
-                    let card = &a.devices[i];
-                    let key = card.key.clone();
-                    let open = self.expanded_cards.contains(&key);
-                    let mut line = g.clone();
-                    line[0] = format!("{} {}", if open { "▾" } else { "▸" }, g[0]);
-                    side = side.child(
-                        cells(&line, false)
-                            .id(("gpu", i))
-                            .cursor_pointer()
-                            .when(open, |d| d.bg(rgb(ui().active)))
-                            .hover(|d| d.bg(rgb(ui().hover)))
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                if !s.expanded_cards.remove(&key) {
-                                    s.expanded_cards.insert(key.clone());
-                                }
-                                cx.notify()
-                            })),
-                    );
-                    if open {
-                        side = side.child(process_panel(card))
-                    }
-                }
-            }
-            if !a.unmapped.is_empty() {
-                side =
-                    side.child(small(format!("卡号待核对 · {} 条记录", a.unmapped.len())).mt_2());
-                for line in &a.unmapped {
-                    side = side.child(small(line.clone()))
-                }
-            }
-            side = side.child(small("点击卡号查看容器和进程").mt_1());
-            side = side.child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .mt_2()
-                    .child(small("显存合计"))
-                    .child(small(a.total.clone())),
-            );
-        } else {
-            side = side.child(small("未读到加速卡指标 · 检查驱动及命令路径"))
-        }
-        side = side
-            .child(headline("主机".into(), a.cores.clone()))
-            .child(measure("CPU", &a.load, &a.cpu))
-            .child(measure("内存", &a.capacity, &a.ram))
-            .child(headline(
-                format!("容器 · {}", a.containers.len()),
-                a.engines.join(" / "),
-            ));
-        if !self.message.is_empty() {
-            side = side.child(
-                div()
-                    .flex_none()
-                    .text_color(rgb(ui().fg))
-                    .bg(rgb(ui().raised))
-                    .rounded_md()
-                    .p_2()
-                    .child(self.message.clone())
-                    .when(!self.busy, |d| {
-                        d.child(
-                            div()
-                                .id("clear-result")
-                                .cursor_pointer()
-                                .text_color(rgb(ui().accent))
-                                .child("关闭")
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    s.message.clear();
-                                    cx.notify()
-                                })),
-                        )
-                    }),
-            );
-        }
-        if !hops.is_empty() && !a.containers.is_empty() {
-            side = side.child(small("跟随 SSH · 只读监控"));
-        }
-        for c in &a.containers {
-            side = side.child(self.container_row(c, cx))
-        }
-        if a.containers.is_empty() {
-            side = side.child(small(if a.engines.is_empty() && a.warnings.iter().any(|w| w.starts_with("docker") || w.starts_with("podman")) {
-                "容器列表暂不可用"
-            } else if a.engines.is_empty() {
-                "未找到 Docker / Podman，请检查命令路径"
-            } else {
-                "暂无容器"
-            }))
-        }
-        side = side.child(
-            div()
-                .id("details")
-                .mt_4()
-                .cursor_pointer()
-                .text_color(rgb(ui().muted))
-                .child(if self.details {
-                    "收起详情"
-                } else {
-                    "设备与采集详情 ›"
-                })
-                .on_click(cx.listener(|s, _, _, cx| {
-                    s.details = !s.details;
-                    cx.notify()
-                })),
-        );
-        if self.details {
-            for item in a.gpu_info.iter().chain(a.notes.iter()) {
-                side = side.child(item.clone())
-            }
-        }
-        side
-    }
-}
 impl Render for Desk {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let vs = w.viewport_size();
         let width = f32::from(vs.width);
         let height = f32::from(vs.height);
-        let visible = width > 780. && w.is_window_active();
+        let visible = width > 640. && w.is_window_active();
         if visible != self.visible {
             self.visible = visible;
             self.refresh(self.active)
         }
-        let side = if width > 780. && !self.hidden && !self.brief {
-            348.
+        let side = if width > 640. && !self.hidden && !self.brief {
+            self.sidebar_width.min((width*0.51).clamp(320.,500.))
         } else {
             0.
         };
@@ -1101,97 +678,52 @@ impl Render for Desk {
             indices.sort_by_key(|i| self.tab_data[*i].id)
         }
         let pw = (width - side) / indices.len() as f32;
-        let mut bar = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .h(px(46.))
-            .flex_none()
-            .bg(rgb(ui().bar))
-            .child(div().text_color(rgb(ui().accent)).child("FLUX  /  TERM  "));
-        let mut tabs = div()
-            .id("tabs")
-            .flex()
-            .gap_2()
-            .min_w_0()
-            .flex_1()
-            .overflow_x_scroll()
-            .track_scroll(&self.tabs);
-        for i in 0..self.panes.len() {
-            tabs = tabs.child(self.tab_element(i, cx))
+        let mut bar = div().flex().items_center().gap_1().px_3().h(px(52.))
+            .flex_none().bg(rgb(ui().bar)).border_b_1().border_color(rgb(ui().border));
+        if width >= 890. {
+            let mut mark = div().flex().flex_col().gap(px(3.)).w(px(22.));
+            for w in [21., 15., 8.] {
+                mark = mark.child(div().w(px(w)).h(px(4.)).rounded_sm().bg(rgb(ui().accent)));
+            }
+            bar = bar.child(div().flex().flex_none().items_center().gap_2().w(px(110.))
+                .child(mark).child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child("FluxTerm")));
         }
-        bar = bar.child(tabs);
-        bar = bar.child(
-            div()
-                .id("new")
-                .cursor_pointer()
-                .child("＋ SSH")
-                .on_click(cx.listener(|s, _, _, cx| s.open_ssh(cx))),
-        );
-        bar = bar
-            .child(
-                div()
-                    .id("split")
-                    .cursor_pointer()
-                    .child(" ◫ 分屏 ")
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        if s.peer.is_some() {
-                            s.peer = None
-                        } else {
-                            let h = s.panes[s.active].host.clone();
-                            s.add(&h, true)
-                        }
-                        cx.notify()
-                    })),
-            )
-            .child(
-                div()
-                    .id("side")
-                    .cursor_pointer()
-                    .child(if self.hidden {
-                        "显示监控"
-                    } else if self.brief {
-                        "展开监控"
-                    } else {
-                        "隐藏监控"
-                    })
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        if s.brief && !s.hidden {
-                            s.set_brief(false, cx);
-                            return;
-                        }
-                        s.hidden = !s.hidden;
-                        s.refresh(s.active);
-                        cx.notify()
-                    })),
-            );
-        bar = bar.child(
-            div()
-                .id("theme")
-                .cursor_pointer()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap_1()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .hover(|d| d.bg(rgb(ui().hover)))
-                .child(div().size(px(10.)).rounded_full().bg(rgb(ui().accent)))
-                .child("主题")
-                .on_click(cx.listener(|s, _, _, cx| s.open_theme(cx))),
-        );
+        let mut tabs = div().id("tabs").flex().items_center().gap_1().min_w_0()
+            .flex_1().overflow_x_scroll().track_scroll(&self.tabs);
+        for i in 0..self.panes.len() { tabs = tabs.child(self.tab_element(i, cx)); }
+        let button = |id: &'static str| div().id(id).flex_none().h(px(31.)).px_2().rounded_md()
+            .flex().items_center().gap_1().text_size(px(12.)).cursor_pointer()
+            .text_color(rgb(ui().muted)).hover(|d| d.text_color(rgb(ui().fg)).bg(rgb(ui().hover)));
+        let quick = if cfg!(target_os="macos") { "⌘ K" } else { "Ctrl ⇧ K" };
+        bar = bar.child(tabs)
+            .child(button("new").text_color(rgb(ui().accent)).child(if width > 760. {"＋ SSH"}else{"＋"})
+                .on_click(cx.listener(|s,_,_,cx| s.open_ssh(cx))))
+            .child(button("quick").border_1().border_color(rgb(ui().border))
+                .child("快速操作").when(width > 970., |d| d.child(small(quick).bg(rgb(ui().raised)).px_1().rounded_sm()))
+                .on_click(cx.listener(|s,_,_,cx| s.open_quick(cx))))
+            .child(button("split").child(div().w(px(16.)).h(px(13.)).border_1().rounded_sm()
+                .border_color(rgb(ui().muted)).flex().justify_center().child(div().w(px(1.)).bg(rgb(ui().muted))))
+                .when(width > 720., |d| d.child(if self.peer.is_some() {"合并"} else {"分屏"}))
+                .on_click(cx.listener(|s,_,_,cx| {
+                    if s.peer.is_some(){ s.peer = None; } else { s.split_active() }
+                    cx.notify()
+                })))
+            .child(button("side").child(if self.hidden || self.brief { "显示监控" } else { "隐藏监控" })
+                .on_click(cx.listener(|s,_,_,cx| s.toggle_side(cx))))
+            .child(button("theme").child(div().size(px(9.)).rounded_full().bg(rgb(ui().accent)))
+                .child("外观").on_click(cx.listener(|s,_,_,cx| s.open_theme(cx))));
         let palette = self.theme.palette();
         let cursor_fg = theme::contrast(palette[3]);
         let (size, cell, line_h) = self.metrics(false);
         let mut body = div().flex().flex_1().min_h_0();
+        let pad = if pw > 460. { 18. } else { 10. };
+        let top = 52. + 2. + 14.;
         for (column, i) in indices.into_iter().enumerate() {
-            let left = pw * column as f32 + 10.;
+            let left = pw * column as f32 + pad;
             let p = &mut self.panes[i];
             p.resize(
-                ((pw - 26.) / cell) as usize,
-                ((height - 110.) / line_h) as usize,
+                ((pw - (2. * pad + 5.)) / cell) as usize,
+                ((height - 114.) / line_h) as usize,
             );
             let mut panel = div()
                 .w(px(pw))
@@ -1199,9 +731,10 @@ impl Render for Desk {
                 .line_height(px(line_h))
                 .flex_none()
                 .overflow_hidden()
-                .p(px(10.))
+                .px(px(pad)).py(px(14.))
+                .when(column > 0, |d| d.border_l_1())
                 .border_t_2()
-                .border_color(rgb(if i == self.active {
+                .border_color(rgb(if self.peer.is_some() && i == self.active {
                     ui().accent
                 } else {
                     ui().border
@@ -1209,10 +742,12 @@ impl Render for Desk {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                        if s.overlay == Overlay::Find { s.close_dialog(cx); }
+                        s.hover_line = None;
                         s.select(i);
                         s.panes[i].select_click(
                             (f32::from(e.position.x) - left) / cell,
-                            (f32::from(e.position.y) - 58.) / line_h,
+                            (f32::from(e.position.y) - top) / line_h,
                             e.click_count as usize,
                             e.modifiers.alt
                                 || (cfg!(target_os = "linux") && e.modifiers.control),
@@ -1220,17 +755,30 @@ impl Render for Desk {
                         cx.notify()
                     }),
                 )
+                .on_mouse_down(MouseButton::Right, cx.listener(move|s,e:&MouseDownEvent,_,cx|{
+                    s.select(i);
+                    s.hover_line = Some(((f32::from(e.position.y)-top)/line_h) as usize);
+                    cx.notify()
+                }))
                 .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
+                    if s.resizing { return; }
+                    if e.pressed_button.is_none() {
+                        let y = ((f32::from(e.position.y)-top)/line_h) as usize;
+                        let hover = (s.active == i && f32::from(e.position.x) > left + pw*0.65 &&
+                            s.tab_data[i].rows.get(y).is_some_and(|(text,_)| !text.is_empty())).then_some(y);
+                        if s.hover_line != hover { s.hover_line = hover; cx.notify(); }
+                    }
                     if e.pressed_button == Some(MouseButton::Left) && s.active == i {
                         s.panes[i].select_at(
                             (f32::from(e.position.x) - left) / cell,
-                            (f32::from(e.position.y) - 58.) / line_h,
+                            (f32::from(e.position.y) - top) / line_h,
                             false,
                         );
                         cx.notify()
                     }
                 }))
                 .on_scroll_wheel(cx.listener(move |s, e: &ScrollWheelEvent, _, cx| {
+                    s.hover_line = None;
                     let dy = f32::from(e.delta.pixel_delta(px(line_h)).y);
                     s.wheel += dy / line_h;
                     let lines = s.wheel.trunc() as i32;
@@ -1260,7 +808,7 @@ impl Render for Desk {
             }
             if self.active == i {
                 let (x, y) = p.cursor();
-                self.anchor = (left + x as f32 * cell, 58. + y as f32 * line_h);
+                self.anchor = (left + x as f32 * cell, top + y as f32 * line_h);
             }
             body = body.child(panel);
         }
@@ -1282,72 +830,108 @@ impl Render for Desk {
         let entity = cx.entity();
         let focus = self.focus.clone();
         let renaming = self.rename_target();
-        let compact = self.brief && !self.hidden && width > 780. && self.entry.is_none()
+        let find = self.overlay == Overlay::Find;
+        let find_width = (width - side - 16.).clamp(215., 530.);
+        if find {
+            self.anchor = (60. + addr.as_ref().map_or(0., |s| s.chars().count() as f32 * 7.84).min(find_width-190.), height-67.);
+        }
+        let compact = self.brief && !self.hidden && self.entry.is_none()
             && self.error.is_empty() && !self.panes[self.active].ended;
+        let active = &self.panes[self.active];
         let status = if renaming.is_some() {
-            "回车保存    Esc 取消    清空名称可恢复默认".into()
+            "Enter 保存    Esc 取消    清空恢复默认".to_string()
         } else if self.entry.is_some() {
-            "回车连接    Esc 取消    登录密码请在终端提示后输入".into()
-        } else if !self.error.is_empty() {
-            self.error.clone()
-        } else if self.panes[self.active].ended {
-            if cfg!(target_os = "macos") {
-                "Session closed   ⌘R reconnect".into()
-            } else {
-                "Session closed   Ctrl+Shift+R reconnect".into()
-            }
-        } else if compact {
-            if self.paused || !self.visible {
-                "监控已暂停".to_string()
-            } else if let Some(a) = &self.stats {
-                if a.error.is_empty() {
-                    self.summary.clone()
-                } else {
-                    format!("监控重试中 · {}", a.error)
-                }
-            } else {
-                "正在确认监控目标…".to_string()
-            }
+            match self.overlay {
+                Overlay::Quick => "快速操作    ↑ ↓ 选择    Enter 确认    Esc 取消",
+                Overlay::Find => "查找    Enter 下一处    Shift Enter 上一处    Esc 退出",
+                Overlay::Insert => "填入前请检查内容，按 Esc 取消",
+                _ => "Enter 连接    Esc 取消    请在终端提示后输入密码",
+            }.to_string()
+        } else if !self.error.is_empty() { self.error.clone() }
+        else if active.ended { "会话已结束    Enter 重新连接".into() }
+        else if compact {
+            if self.paused || !self.visible { "监控已暂停".to_string() }
+            else if let Some(a) = &self.stats {
+                if a.error.is_empty() { self.summary.clone() } else { format!("监控重试中 · {}", a.error) }
+            } else { "正在确认监控目标…".to_string() }
         } else {
-            if cfg!(target_os = "macos") {
-                "⌘N 本机   ⌘T SSH   ⌘D 分屏   ⌘S 合并   ⌘B 监控   ⌘P 暂停   ⌘W 关闭   ⌘V 粘贴"
-                    .into()
-            } else {
-                "Ctrl+Shift  N 本机   T SSH   D 分屏   S 合并   B 监控   P 暂停   W 关闭   V 粘贴"
-                    .into()
+            let mut route = active.host.clone();
+            if let Some(sample) = &self.stats {
+                for hop in &sample.hops { route.push_str("  ›  "); route.push_str(hop); }
+            } else if let Some(last) = &self.tab_data[self.active].followed {
+                route.push_str("  ›  "); route.push_str(last);
             }
+            if let Some((_, name)) = &active.target { route.push_str("  /  "); route.push_str(name); }
+            if self.hidden { route.push_str("    ·    监控已隐藏"); }
+            else if self.paused || !self.visible { route.push_str("    ·    采集暂停"); }
+            route
         };
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .font_family(MONO)
-            .text_size(px(13.))
-            .line_height(px(19.))
-            .bg(rgb(ui().bg))
-            .text_color(rgb(ui().fg))
-            .relative()
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::key))
-            .child(bar)
-            .child(body)
-            .child(
-                div()
-                    .flex_none()
-                    .bg(rgb(ui().bar))
-                    .px_3()
-                    .py_2()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .when(compact, |bar| bar.child(
-                        div().id("expand-brief").cursor_pointer().flex_none().pr_3()
-                            .text_color(rgb(ui().accent)).child("监控 ↗")
-                            .on_click(cx.listener(|s, _, _, cx| s.set_brief(false, cx))),
-                    ))
-                    .child(div().flex_1().min_w_0().truncate().child(status))
-                    .child(small(format!("{} px", self.font_size))),
-            )
+        let mut footer = div().flex_none().h(px(32.)).border_t_1().border_color(rgb(ui().border))
+            .bg(rgb(ui().bar)).px_3().flex().gap_3().items_center()
+            .text_color(rgb(ui().muted)).text_size(px(12.));
+        if compact {
+            footer = footer.child(div().id("expand-brief").cursor_pointer().flex_none()
+                .text_color(rgb(ui().accent)).child("监控 ↗")
+                .on_click(cx.listener(|s,_,_,cx| s.set_brief(false, cx))));
+        } else {
+            footer = footer.child(div().size(px(7.)).rounded_full().flex_none().bg(rgb(
+                if active.ended || !self.error.is_empty() {ui().danger}
+                else if active.host != "local" && !self.tab_data[self.active].ready {ui().warning}
+                else {ui().success})));
+        }
+        footer = footer.child(div().flex_1().min_w_0().truncate().child(status));
+        if self.entry.is_none() && !compact {
+            footer = footer.child(div().id("find").cursor_pointer().flex_none().child("查找")
+                .hover(|d|d.text_color(rgb(ui().accent)))
+                .on_click(cx.listener(|s,_,_,cx|s.open_find(cx))))
+                .when(width > 740., |d|d.child(small("UTF-8")))
+                .child(small(format!("{} px",self.font_size)));
+            if width > 640. {
+                footer = footer.child(div().id("brief").cursor_pointer().flex_none().text_color(rgb(ui().accent))
+                    .child(if self.hidden { "显示监控" } else { "精简模式" })
+                    .on_click(cx.listener(|s,_,_,cx| if s.hidden { s.toggle_side(cx) } else { s.set_brief(true,cx) })));
+            }
+        }
+        let mut root = div().size_full().flex().flex_col().font_family(MONO)
+            .text_size(px(13.)).line_height(px(19.)).bg(rgb(ui().bg)).text_color(rgb(ui().fg))
+            .relative().track_focus(&self.focus).on_key_down(cx.listener(Self::key))
+            .on_mouse_move(cx.listener(move |s,e:&MouseMoveEvent,_,cx| {
+                if s.resizing {
+                    if e.pressed_button != Some(MouseButton::Left) { s.resizing = false; }
+                    else {
+                        let new = (width - f32::from(e.position.x)).round().clamp(320.,(width*0.51).clamp(320.,500.));
+                        if new != s.sidebar_width { s.sidebar_width = new; cx.notify(); }
+                    }
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|s,_,_,_| s.resizing = false))
+            .child(bar).child(body).child(footer);
+        if side > 0. {
+            root = root.child(div().id("resize").absolute().left(px(width-side-3.)).w(px(6.))
+                .top(px(52.)).bottom(px(32.)).cursor(CursorStyle::ResizeLeftRight)
+                .hover(|d|d.bg(rgb(ui().active)))
+                .on_mouse_down(MouseButton::Left,cx.listener(|s,e:&MouseDownEvent,_,cx| {
+                    cx.stop_propagation();
+                    if e.click_count == 2 { s.sidebar_width=350.; s.resizing=false; cx.notify(); }
+                    else { s.resizing=true; }
+                })));
+        }
+        if let Some(y) = self.hover_line && y < active.height() && self.entry.is_none()
+            && self.menu.is_none() && self.pending.is_none() && self.editor.is_none() && !self.resizing
+            && let Some((text,_)) = self.tab_data[self.active].rows.get(y)
+            && !text.is_empty() && pw > 230. {
+            let left = if self.peer.is_some_and(|i| self.tab_data[i].id < self.tab_data[self.active].id) { pw } else { 0. };
+            root = root.child(div().absolute().top(px(top + y as f32 * line_h))
+                .left(px(left + pw - 112.)).occlude().flex().items_center().h(px(line_h.max(19.)))
+                .rounded_md().bg(rgb(ui().raised)).text_size(px(11.))
+                .child(div().id("copy-line").px_2().cursor_pointer().child("复制")
+                    .hover(|d|d.text_color(rgb(ui().accent)))
+                    .on_click(cx.listener(move|s,_,_,cx|s.line_action(y,false,cx))))
+                .child(div().id("paste-line").px_2().cursor_pointer().child("填入…")
+                    .hover(|d|d.text_color(rgb(ui().accent)))
+                    .on_click(cx.listener(move|s,_,_,cx|s.line_action(y,true,cx)))));
+        }
+        root
             .child(
                 canvas(
                     |_, _, _| (),
@@ -1362,6 +946,7 @@ impl Render for Desk {
                 root.child(self.tab_menu(m, width, height, cx))
             })
             .when_some(addr, |root, s| {
+                if find { return root.child(self.find_bar(s, find_width, cx)); }
                 root.child(
                     div()
                         .absolute()
@@ -1385,7 +970,11 @@ impl Render for Desk {
                                         .child(if renaming.is_some() {
                                             "重命名标签"
                                         } else {
-                                            "新建 SSH 连接"
+                                            match self.overlay {
+                                                Overlay::Quick => "快速操作",
+                                                Overlay::Insert => "填入当前终端",
+                                                _ => "新建 SSH 连接",
+                                            }
                                         })
                                         .child(
                                             div()
@@ -1414,7 +1003,11 @@ impl Render for Desk {
                                         .child(if s.is_empty() && renaming.is_some() {
                                             "▎输入名称，留空恢复默认".to_string()
                                         } else if s.is_empty() {
-                                            "▎搜索 SSH 别名或输入 user@host:端口".to_string()
+                                            match self.overlay {
+                                                Overlay::Quick => "▎搜索标签、主机或操作",
+                                                Overlay::Insert => "▎请检查要填入的单行文本",
+                                                _ => "▎搜索 SSH 别名或输入 user@host:端口",
+                                            }.to_string()
                                         } else {
                                             format!("{s}▎")
                                         }),
@@ -1434,14 +1027,18 @@ impl Render for Desk {
                                             {
                                                 format!("当前标签　{}", self.title(i))
                                             } else if self.error.is_empty() {
-                                                "例如  node-08  或  ssh -p 2222 dev@node-08"
-                                                    .to_string()
+                                                match self.overlay {
+                                                    Overlay::Quick => "当前会话  ·  ".to_owned() + &self.title(self.active),
+                                                    Overlay::Insert => "仅填入单行文本，按回车确认填入；不会自动执行".to_owned(),
+                                                    _ => "例如  node-08  或  ssh -p 2222 dev@node-08".to_owned(),
+                                                }
                                             } else {
                                                 self.error.clone()
                                             },
                                         ),
                                 )
-                                .when(renaming.is_none(), |d| d.child(self.host_list(height, cx)))
+                                .when(self.overlay == Overlay::Quick, |d| d.child(self.quick_list(height, cx)))
+                                .when(self.overlay == Overlay::Plain && renaming.is_none(), |d| d.child(self.host_list(height,cx)))
                                 .child(
                                     div()
                                         .flex()
@@ -1471,10 +1068,14 @@ impl Render for Desk {
                                                 .child(if renaming.is_some() {
                                                     "保存"
                                                 } else {
-                                                    "连接"
+                                                    match self.overlay { Overlay::Insert => "填入", Overlay::Quick => "确认", _ => "连接" }
                                                 })
                                                 .on_click(cx.listener(|s, _, _, cx| {
-                                                    s.submit_entry();
+                                                    match s.overlay {
+                                                        Overlay::Quick => s.choose("enter",cx),
+                                                        Overlay::Insert => s.insert_preview(cx),
+                                                        _ => s.submit_entry(),
+                                                    }
                                                     cx.notify()
                                                 })),
                                         ),
@@ -1530,7 +1131,7 @@ fn main() {
                     w.focus(&focus);
                     cx.observe_window_activation(w, |s, w, cx| {
                         if !w.is_window_active() {
-                            s.menu = None
+                            s.resizing = false; s.menu = None
                         }
                         cx.notify()
                     })
@@ -1620,6 +1221,7 @@ fn main() {
                                         {
                                             prev.error = info.error;
                                         } else {
+                                            s.expanded_cards.sync(&info);
                                             s.stats = Some(info);
                                         }
                                         dirty = true
@@ -1664,6 +1266,12 @@ fn main() {
                         visible: false,
                         details: false,
                         expanded_cards: Default::default(),
+                        overlay: Overlay::Plain,
+                        choice: 0,
+                        matches: (0,0),
+                        sidebar_width: 350.,
+                        resizing: false,
+                        hover_line: None,
                         manage: None,
                         pending: None,
                         busy: false,
@@ -1681,4 +1289,70 @@ fn main() {
         .unwrap();
         cx.activate(true);
     });
+}
+
+impl Desk {
+    fn host_list(&self, height: f32, cx: &mut Context<Self>) -> Div {
+        let mut section = div().mt_3();
+        let Some(h) = self.hosts.as_ref() else {
+            return section.child(small("正在读取 ~/.ssh/config…"));
+        };
+        let query = self
+            .entry
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let mut list = div()
+            .id("config-hosts")
+            .max_h(px((height - 340.).clamp(42., 240.)))
+            .overflow_y_scroll();
+        let mut count = 0;
+        for (i, alias) in h
+            .names
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.to_ascii_lowercase().contains(&query))
+            .take(101)
+        {
+            if count == 100 {
+                list = list.child(small("输入更多字符缩小范围"));
+                break;
+            }
+            count += 1;
+            let name = alias.clone();
+            list = list.child(
+                div()
+                    .id(("alias", i))
+                    .cursor_pointer()
+                    .rounded_md()
+                    .px_2()
+                    .py_1()
+                    .flex()
+                    .justify_between()
+                    .hover(|d| d.bg(rgb(ui().hover)))
+                    .child(div().truncate().child(name.clone()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(ui().accent))
+                            .child("连接 ↗"),
+                    )
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.ime.clear();
+                        s.entry = Some(name.clone());
+                        s.submit_entry();
+                        cx.notify()
+                    })),
+            );
+        }
+        section = section.child(small(format!("~/.ssh/config  ·  {} 台主机", h.names.len())));
+        if !h.warning.is_empty() {
+            section = section.child(small(h.warning.clone()))
+        }
+        if count == 0 && h.warning.is_empty() {
+            section = section.child(small("没有匹配的 Host，可直接输入地址连接"))
+        }
+        section.child(list)
+    }
 }

@@ -50,6 +50,9 @@ jobs:
           name: Interaction
           path: |
             /tmp/Block.png
+            /tmp/Palette.png
+            /tmp/Find.png
+            /tmp/Split.png
             /tmp/Lab.png
             /tmp/Compute.png
             /tmp/Compact.png

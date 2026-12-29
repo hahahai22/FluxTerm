@@ -1,0 +1,608 @@
+//! A numeric inspector for the focused terminal. Only re-sort and rebuild
+//! process links on a new sample or a change of sort order.
+use super::*;
+use fluxterm::monitor::Container;
+use std::{cmp::Ordering, collections::BTreeSet};
+
+pub(super) struct CardState {
+    groups: Vec<Vec<usize>>,
+    totals: Vec<Option<String>>,
+    column: usize,
+    descending: bool,
+    open: BTreeSet<String>,
+    full: BTreeSet<String>,
+    selected: Option<(String, String)>,
+    initialized: bool,
+    scroll: ScrollHandle,
+}
+
+impl Default for CardState {
+    fn default() -> Self {
+        Self {
+            groups: Vec::new(),
+            totals: Vec::new(),
+            column: 0,
+            descending: false,
+            open: BTreeSet::new(),
+            full: BTreeSet::new(),
+            selected: None,
+            initialized: false,
+            scroll: ScrollHandle::new(),
+        }
+    }
+}
+
+fn reading(value: &str) -> Option<f64> {
+    value.trim_start_matches('#').trim_end_matches(['%', 'W', 'C', '°'])
+        .trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn compare(left: &str, right: &str, descending: bool) -> Ordering {
+    match (reading(left), reading(right)) {
+        (Some(a), Some(b)) if descending => b.total_cmp(&a),
+        (Some(a), Some(b)) => a.total_cmp(&b),
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+impl CardState {
+    pub(super) fn clear(&mut self) {
+        *self = Self::default()
+    }
+
+    pub(super) fn linked(&self, c: &Container) -> bool {
+        self.selected.as_ref().is_some_and(|(e, id)| c.engine == *e && c.id == *id)
+    }
+
+    pub(super) fn usage(&self, i: usize) -> Option<&str> {
+        self.totals.get(i).and_then(Option::as_deref)
+    }
+
+    fn sort(&mut self, sample: &Snapshot) {
+        let (column, descending) = (self.column, self.descending);
+        for cards in &mut self.groups {
+            cards.sort_by(|&i, &j| compare(&sample.gpus[i][column], &sample.gpus[j][column], descending)
+                .then(i.cmp(&j)));
+        }
+    }
+
+    fn follow(&mut self, sample: &Snapshot, index: usize) {
+        self.open.clear();
+        for d in &sample.devices {
+            if d.owners.iter().any(|group| group.container == Some(index)) {
+                self.open.insert(d.key.clone());
+            }
+        }
+    }
+
+    pub(super) fn sync(&mut self, sample: &Snapshot) {
+        self.groups.clear();
+        let mut models = std::collections::HashMap::new();
+        for (i, model) in sample.models.iter().enumerate() {
+            let slot = *models.entry(model).or_insert_with(|| {
+                self.groups.push(Vec::new());
+                self.groups.len() - 1
+            });
+            self.groups[slot].push(i);
+        }
+        self.sort(sample);
+        // Do not parse rounded per-card labels. Sum the actual PID samples
+        // after ownership deduplication and preserve the partial-data marker.
+        let mut usage = vec![(0.0, 0usize, 0usize); sample.containers.len()];
+        for d in &sample.devices {
+            for group in &d.owners {
+                let Some(index) = group.container else { continue };
+                let (total, known, all) = &mut usage[index];
+                for p in &group.processes {
+                    *all += 1;
+                    if let Some(mib) = p.mib {
+                        *total += mib;
+                        *known += 1;
+                    }
+                }
+            }
+        }
+        self.totals = usage.into_iter().map(|(total, known, all)| {
+            if all == 0 { return None; }
+            if known == 0 { return Some("—".to_string()); }
+            let prefix = if known < all { "≥" } else { "" };
+            let n = if total >= 1024. {
+                format!("{:.1} GiB", total / 1024.)
+            } else {
+                fluxterm::ownership::size(Some(total))
+            };
+            Some(format!("{prefix}{n}"))
+        }).collect();
+        if self.selected.is_some() {
+            if let Some(i) = sample.containers.iter().position(|c| self.linked(c))
+                && self.usage(i).is_some()
+            {
+                self.follow(sample, i);
+            } else {
+                self.selected = None;
+                self.open.clear();
+            }
+        }
+        if !self.initialized && !sample.devices.is_empty() {
+            // Open only once per target. A refresh must never re-open a
+            // collapsed card or jump to a different process while reading.
+            let hot = sample.gpus.iter().enumerate()
+                .filter_map(|(i, g)| Some((i, reading(&g[1])?)))
+                .max_by(|(i, a), (j, b)| a.total_cmp(b).then(j.cmp(i)));
+            let index = hot.map_or(0, |(i, _)| i);
+            self.open.insert(sample.devices[index].key.clone());
+            self.initialized = true;
+        }
+    }
+}
+
+fn title(icon: &'static str, text: &str, count: Option<usize>, meta: String) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_2()
+        .mt(px(12.))
+        .mb(px(5.))
+        .h(px(24.))
+        .text_size(px(13.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(div().text_color(rgb(ui().muted)).text_size(px(15.)).child(icon))
+        .child(text.to_owned())
+        .when_some(count, |d, n| {
+            d.child(small(n.to_string()).px_1().rounded_sm().bg(rgb(ui().raised)))
+        })
+        .child(small(meta).font_weight(FontWeight::NORMAL).flex_1().min_w_0().truncate().text_right())
+}
+
+fn grid() -> Div {
+    div().flex_none().flex().items_center().px_1().rounded_md()
+}
+
+// Fixed numeric proportions keep model headers and every card aligned
+// while dragging the inspector boundary. Leave space for scrollbars.
+fn column(width: f32, i: usize) -> Div {
+    let weights = [0.18, 0.215, 0.175, 0.235, 0.195];
+    div().w(px((width - 43.) * weights[i])).flex_none().truncate()
+        .when(i != 0, |d| d.text_right())
+}
+
+fn metric(label: &'static str, description: &str, metric: &str) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .h(px(29.))
+        .child(div().w(px(40.)).child(label))
+        .child(small(description.to_owned()).flex_1().min_w_0().truncate().text_right())
+        .child(
+            div()
+                .w(px(62.))
+                .text_right()
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(ui().success))
+                .child(metric.to_owned()),
+        )
+}
+
+fn rule() -> Div {
+    div().mt(px(10.)).flex_none().h(px(1.)).bg(rgb(ui().border))
+}
+
+impl Desk {
+    pub(super) fn inspect_container(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(sample) = self.stats.as_ref() else { return };
+        let Some(c) = sample.containers.get(i) else { return };
+        let state = &mut self.expanded_cards;
+        if state.usage(i).is_none() { return; }
+        if state.linked(c) {
+            state.selected = None;
+            state.open.clear();
+        } else {
+            state.selected = Some((c.engine.clone(), c.id.clone()));
+            state.follow(sample, i);
+            state.scroll.scroll_to_item(0);
+        }
+        self.manage = None;
+        cx.notify();
+    }
+
+    fn process_panel(&self, i: usize, card: &fluxterm::ownership::Device, cx: &mut Context<Self>) -> Div {
+        let mut d = div().flex_none().mt_1().mb_1().px_2().py_1().rounded_md()
+            .bg(rgb(ui().bg)).text_size(px(11.)).line_height(px(20.));
+        if card.owners.is_empty() {
+            return d.child(small("暂无进程记录 · 空闲或权限不足"));
+        }
+        let full = self.expanded_cards.full.contains(&card.key);
+        let mut left = if full { usize::MAX } else { 8 };
+        // Keep the selected owner visible even if a single larger tenant
+        // would otherwise fill the short process list.
+        let first = self.expanded_cards.selected.as_ref().and_then(|_| {
+            card.owners.iter().position(|group| {
+                group.container.and_then(|index| self.stats.as_ref()?.containers.get(index))
+                    .is_some_and(|c| self.expanded_cards.linked(c))
+            })
+        });
+        let others = (0..card.owners.len()).filter(|&i| Some(i) != first);
+        for group_idx in first.into_iter().chain(others) {
+            if left == 0 { break; }
+            let group = &card.owners[group_idx];
+            let selected = Some(group_idx) == first;
+            let mut heading = div().flex().items_center().gap_1().h(px(22.))
+                .when(selected, |d| d.rounded_sm().bg(rgb(ui().active)));
+            let name = div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(ui().success)).child(group.label.clone());
+            heading = if let Some(index) = group.container {
+                heading.child(name.id(SharedString::from(format!("owner-{i}-{group_idx}")))
+                    .cursor_pointer().hover(|d| d.text_color(rgb(ui().accent)))
+                    .on_click(cx.listener(move |s, _, _, cx| s.inspect_container(index, cx))))
+            } else {
+                heading.child(name)
+            };
+            d = d.child(heading.child(div().flex_none().child(group.usage.clone())));
+            for p in group.processes.iter().take(left) {
+                d = d.child(
+                    div().flex().items_center().gap_1()
+                        .child(small(format!("PID {}", p.pid)).w(px(84.)).flex_none())
+                        .child(div().flex_1().min_w_0().truncate().child(p.name.clone()))
+                        .child(small(fluxterm::ownership::size(p.mib)).flex_none())
+                );
+                left -= 1;
+            }
+        }
+        if card.count > 8 {
+            let key = card.key.clone();
+            d = d.child(div().id(("all-processes", i)).cursor_pointer().text_color(rgb(ui().accent))
+                .child(if full { "收起进程".to_string() } else { format!("展开全部 {} 个进程", card.count) })
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    if !s.expanded_cards.full.remove(&key) {
+                        s.expanded_cards.full.insert(key.clone());
+                    }
+                    cx.notify()
+                })));
+        }
+        d
+    }
+    pub(super) fn sidebar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let host = self.panes[self.active].host.clone();
+        let ended = self.panes[self.active].ended;
+        let hops = self.stats.as_ref().map_or(&[][..], |a| a.hops.as_slice());
+        let label = if ended {
+            "会话结束"
+        } else if self.paused || !self.visible {
+            "已暂停"
+        } else if self.stats.is_none() && host != "local" {
+            if self.tab_data[self.active].ready || cfg!(windows) { "采集中" } else { "等待登录" }
+        } else if self.stats.as_ref().is_some_and(|s| !s.error.is_empty()) {
+            "重试中"
+        } else {
+            "10 s"
+        };
+        let mut side = div()
+            .id("stats")
+            .track_scroll(&self.expanded_cards.scroll)
+            .border_l_1()
+            .border_color(rgb(ui().border))
+            .w(px(width))
+            .flex_none()
+            .overflow_y_scroll()
+            .px(px(15.))
+            .pb_4()
+            .bg(rgb(ui().panel))
+            .text_size(px(12.))
+            .line_height(px(20.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(50.))
+                    .child(div().size(px(7.)).flex_none().rounded_full().mr_2()
+                        .bg(rgb(if ended || self.paused || !self.visible {
+                            ui().muted
+                        } else if self.stats.as_ref().is_some_and(|s| s.error.is_empty()) {
+                            ui().success
+                        } else {
+                            ui().warning
+                        })))
+                    .flex_none()
+                    .border_b_1()
+                    .border_color(rgb(ui().border))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(ui().fg))
+                            .child(if let Some(last) = hops.last() {
+                                let node = &self.stats.as_ref().unwrap().node;
+                                if node.is_empty() || last == node { last.clone() } else { format!("{last} · {node}") }
+                            } else if host == "local" {
+                                "local · 本机".to_string()
+                            } else if let Some(a) = self.stats.as_ref().filter(|a| !a.node.is_empty() && a.node != host) {
+                                format!("{host} · {}", a.node)
+                            } else {
+                                host.clone()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("compact")
+                            .cursor_pointer()
+                            .px_2()
+                            .text_color(rgb(ui().accent))
+                            .hover(|d| d.bg(rgb(ui().hover)))
+                            .child("精简")
+                            .on_click(cx.listener(|s, _, _, cx| s.set_brief(true, cx))),
+                    )
+                    .child(small(label))
+                    .child(
+                        div()
+                            .id("pause")
+                            .cursor_pointer()
+                            .px_3()
+                            .text_color(rgb(ui().muted))
+                            .child(if self.paused { "▶" } else { "Ⅱ" })
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.paused = !s.paused;
+                                s.refresh(s.active);
+                                cx.notify()
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("retry")
+                            .cursor_pointer()
+                            .text_size(px(16.))
+                            .text_color(rgb(ui().muted))
+                            .child("↻")
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.retry();
+                                cx.notify()
+                            })),
+                    ),
+            );
+        if ended {
+            return side.child("会话已结束 · 点击 ↻ 重连");
+        }
+        let Some(a) = &self.stats else {
+            return side.child(
+                small(if self.paused || !self.visible {
+                    "监控已暂停"
+                } else if host == "local" || self.tab_data[self.active].ready || cfg!(windows) {
+                    "正在采集…"
+                } else {
+                    "请在终端完成登录和主机指纹确认。"
+                })
+                .mt_3(),
+            );
+        };
+        if !hops.is_empty() {
+            let route = std::iter::once(host.as_str()).chain(hops.iter().map(String::as_str))
+                .collect::<Vec<_>>().join("  ›  ");
+            side = side.child(div().mt_2().text_size(px(11.)).text_color(rgb(ui().info)).child(route));
+        }
+        if !a.error.is_empty() {
+            side = side.child(div().mt_3().text_color(rgb(ui().warning))
+                .child(a.error.clone()));
+            if a.node.is_empty() {
+                return side.child(small("将自动重试，也可点 ↻ 刷新"));
+            }
+            side = side.child(small("以下是上次成功的数据 · 暂停容器操作"));
+        }
+        for warning in &a.warnings {
+            side = side.child(div().mt_2().text_color(rgb(ui().warning)).child(warning.clone()));
+        }
+        if host == "local" && hops.is_empty() && a.gpus.is_empty() && a.engines.is_empty() {
+            side = side.child(div().id("monitor-ssh").cursor_pointer().mt_2()
+                .text_color(rgb(ui().accent)).child("正在监控本机 · 新建 SSH 监控会话 ↗")
+                .on_click(cx.listener(|s, _, _, cx| s.open_ssh(cx))));
+        }
+        let family = |name: &str| {
+            if name.starts_with("昇腾") {
+                "NPU"
+            } else if name.starts_with("海光") {
+                "DCU"
+            } else if name.starts_with("昆仑芯") {
+                "XPU"
+            } else if name.starts_with("寒武纪") {
+                "MLU"
+            } else {
+                "GPU"
+            }
+        };
+        let category =
+            if a.models.is_empty() || a.models.iter().any(|m| family(m) != family(&a.models[0])) {
+                "加速卡"
+            } else {
+                family(&a.models[0])
+            };
+        let state = &self.expanded_cards;
+        side = side.child(title("▤", category, Some(a.gpus.len()), a.power.clone()));
+        if !a.gpus.is_empty() {
+            for (group_idx, group) in state.groups.iter().enumerate() {
+                let model = &a.models[group[0]];
+                let labels = ["卡号", if family(model) == "NPU" { "AICore" } else { "利用率" },
+                    "显存", "功耗", "温度"];
+                let mut header = grid().h(px(25.)).text_size(px(11.)).text_color(rgb(ui().muted));
+                for (j, label) in labels.iter().enumerate() {
+                    let arrow = if j != state.column { "" } else if state.descending { "↓" } else { "↑" };
+                    header = header.child(
+                        column(width, j).id(("metric-sort", group_idx * 5 + j))
+                            .cursor_pointer().hover(|d| d.text_color(rgb(ui().accent)))
+                            .child(format!("{label}{arrow}"))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                let state = &mut s.expanded_cards;
+                                state.descending = if state.column == j { !state.descending } else { j != 0 };
+                                state.column = j;
+                                if let Some(a) = &s.stats {
+                                    state.sort(a);
+                                }
+                                cx.notify()
+                            }))
+                    );
+                }
+                side = side.child(small(model.clone()).mt_1()).child(header);
+                for &i in group {
+                    let card = &a.devices[i];
+                    let key = card.key.clone();
+                    let open = state.open.contains(&key);
+                    let values = &a.gpus[i];
+                    let mut row = grid().h(px(33.));
+                    for (j, text) in values.iter().enumerate() {
+                        let color = match j {
+                            0 => if open { ui().accent } else { ui().muted },
+                            1 if reading(text).is_some_and(|n| n >= 80.) => ui().success,
+                            2 => ui().accent,
+                            4 if reading(text).is_some_and(|n| n >= 80.) => ui().warning,
+                            _ => ui().fg,
+                        };
+                        let label = if j == 0 {
+                            format!("{} {text}", if open { "▾" } else { "▸" })
+                        } else {
+                            text.clone()
+                        };
+                        row = row.child(column(width, j).text_color(rgb(color)).child(label));
+                    }
+                    side = side.child(
+                        row.id(("gpu", i)).cursor_pointer()
+                            .when(open, |d| d.bg(rgb(ui().active)))
+                            .hover(|d| d.bg(rgb(ui().hover)))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                let state = &mut s.expanded_cards;
+                                state.selected = None;
+                                if !state.open.remove(&key) {
+                                    state.open.insert(key.clone());
+                                }
+                                cx.notify()
+                            })),
+                    );
+                    if open {
+                        side = side.child(self.process_panel(i, card, cx))
+                    }
+                }
+            }
+            if !a.unmapped.is_empty() {
+                side = side.child(small(format!("卡号待核对 · {} 条记录", a.unmapped.len())).mt_2());
+                for line in &a.unmapped {
+                    side = side.child(small(line.clone()))
+                }
+            }
+            side = side.child(rule()).child(
+                div().flex().items_center().justify_between().h(px(32.))
+                    .child(small("显存合计"))
+                    .child(a.total.clone()),
+            );
+        } else {
+            side = side.child(small("未读到加速卡指标 · 检查驱动及命令路径"))
+        }
+        side = side.child(rule())
+            .child(title("▣", "主机", None, a.cores.clone()))
+            .child(metric("CPU", &a.load, &a.cpu))
+            .child(metric("内存", &a.capacity, &a.ram))
+            .child(rule())
+            .child(title("⬡", "容器", Some(a.containers.len()), a.engines.join(" / ")));
+        if !self.message.is_empty() {
+            side = side.child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(ui().fg))
+                    .bg(rgb(ui().raised))
+                    .rounded_md()
+                    .p_2()
+                    .child(self.message.clone())
+                    .when(!self.busy, |d| {
+                        d.child(
+                            div()
+                                .id("clear-result")
+                                .cursor_pointer()
+                                .text_color(rgb(ui().accent))
+                                .child("关闭")
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.message.clear();
+                                    cx.notify()
+                                })),
+                        )
+                    }),
+            );
+        }
+        if !hops.is_empty() && !a.containers.is_empty() {
+            side = side.child(small("跟随 SSH · 只读监控"));
+        }
+        for (i, c) in a.containers.iter().enumerate() {
+            side = side.child(self.container_row(i, c, cx))
+        }
+        if a.containers.is_empty() {
+            side = side.child(small(if a.engines.is_empty() && a.warnings.iter().any(|w| w.starts_with("docker") || w.starts_with("podman")) {
+                "容器列表暂不可用"
+            } else if a.engines.is_empty() {
+                "未找到 Docker / Podman，请检查命令路径"
+            } else {
+                "暂无容器"
+            }))
+        }
+        side = side.child(
+            div()
+                .id("details")
+                .mt_4()
+                .cursor_pointer()
+                .text_color(rgb(ui().muted))
+                .child(if self.details {
+                    "收起详情"
+                } else {
+                    "设备与采集详情 ›"
+                })
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.details = !s.details;
+                    cx.notify()
+                })),
+        );
+        if self.details {
+            for item in a.gpu_info.iter().chain(a.notes.iter()) {
+                side = side.child(item.clone())
+            }
+        }
+        side
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CardState, Snapshot};
+    #[test]
+    fn hot_card_sort_and_manual_collapse_survive_samples() {
+        let sample = Snapshot::parse(
+            "GPU|2|a|H100|9|128|1024|83|100|47\nGPU|10|b|H100|92|256|1024|120|200|49\nGPU|3|c|H100||||||",
+        );
+        let mut view = CardState::default();
+        view.sync(&sample);
+        assert_eq!(view.groups[0], [0, 2, 1]);
+        assert!(view.open.contains("b"));
+        view.open.clear();
+        view.column = 3;
+        view.descending = true;
+        view.sync(&sample);
+        assert_eq!(view.groups[0], [1, 0, 2]);
+        assert!(view.open.is_empty());
+    }
+    #[test]
+    fn link_matches_identity_and_partial_sums_only() {
+        let id = "a".repeat(64);
+        let log = format!("BOX|docker|{id}|worker|running\nGPU|0|aa|H100|10|2048|4096|100|200|50\n\
+            GPU|1|ab|H100|20|2048|4096|100|200|50\nPROC|aa|1|1024|{id}|task|0|smi\n\
+            PROC|ab|1|-|{id}|task|0|smi");
+        let mut view = CardState::default();
+        view.selected = Some(("docker".to_string(), id.clone()));
+        view.initialized = true;
+        view.sync(&Snapshot::parse(&log));
+        assert_eq!(view.usage(0), Some("≥1.0 GiB"));
+        assert_eq!(view.open.len(), 2);
+        view.sync(&Snapshot::parse(&log.replace("docker", "podman")));
+        assert!(view.selected.is_none());
+        assert!(view.open.is_empty());
+    }
+}

@@ -11,6 +11,9 @@ pub struct Process {
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Owner {
+    /// Index in this snapshot's final container list, only for an exact,
+    /// unambiguous full-ID match. Never identify containers by display name.
+    pub container: Option<usize>,
     pub label: String,
     pub usage: String,
     pub processes: Vec<Process>,
@@ -153,7 +156,8 @@ pub(crate) fn attach(s: &mut Snapshot, log: &str) {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         let usage = sum(&rows);
-        let label = if let Some(&(index, 1)) = matches.get(owner) {
+        let container = matches.get(owner).and_then(|&(i, n)| (n == 1).then_some(i));
+        let label = if let Some(index) = container {
             let c = &mut s.containers[index];
             let vendor = match s.devices[i].key.split('-').next().unwrap_or("") {
                 "AMD" => "AMD",
@@ -180,6 +184,7 @@ pub(crate) fn attach(s: &mut Snapshot, log: &str) {
         let card = &mut s.devices[i];
         card.count += rows.len();
         card.owners.push(Owner {
+            container,
             label,
             usage,
             processes: rows,
@@ -207,9 +212,26 @@ mod tests {
         let s = Snapshot::parse(&log);
         assert!(s.containers.iter().all(|c| c.vram == "—"));
         assert_eq!(s.devices[0].owners[0].label, "容器 aaaaaaaaaaaa…");
+        assert_eq!(s.devices[0].owners[0].container, None);
         let s = Snapshot::parse(&log.replace("first|running", "first|exited"));
         assert_eq!(s.devices[0].owners[0].label, "second · podman");
+        assert_eq!(s.devices[0].owners[0].container, Some(1));
         assert_eq!(s.containers[1].vram, "NV #0 256 MiB");
+    }
+    #[test]
+    fn owner_indices_follow_final_order_and_distinguish_engines() {
+        let podman = "a".repeat(64);
+        let docker = "b".repeat(64);
+        let stopped = "c".repeat(64);
+        let s = Snapshot::parse(&format!(
+            "BOX|docker|{stopped}|old|exited\nBOX|podman|{podman}|serve|running\n\
+             BOX|docker|{docker}|serve|running\nGPU|0|gpu-0|H100|50|4096|8192|80|150|45\n\
+             PROC|gpu-0|12|256|{docker}|worker|0|smi\nPROC|gpu-0|13|128|{podman}|worker|0|smi"
+        ));
+        let owners = &s.devices[0].owners;
+        assert_eq!(s.containers[owners[0].container.unwrap()].engine, "docker");
+        assert_eq!(s.containers[owners[1].container.unwrap()].engine, "podman");
+        assert_eq!(s.containers[2].name, "old");
     }
     #[test]
     fn same_index_distinct_cards_and_pids() {

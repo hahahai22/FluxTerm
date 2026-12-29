@@ -4,7 +4,7 @@ use fluxterm::monitor::{Action, Container, control};
 use gpui::{prelude::*, *};
 
 impl Desk {
-    pub(super) fn container_row(&self, c: &Container, cx: &mut Context<Self>) -> Div {
+    pub(super) fn container_row(&self, index: usize, c: &Container, cx: &mut Context<Self>) -> Div {
         let host = self.panes[self.active].host.clone();
         let running = c.status == "running";
         let key = format!("{}-{}", c.engine, c.id);
@@ -13,25 +13,32 @@ impl Desk {
         let available =
             !self.panes[self.active].ended && !self.paused && self.visible && !self.busy
                 && self.stats.as_ref().is_some_and(|a| a.error.is_empty() && a.hops.is_empty());
+        let linked = self.expanded_cards.linked(c);
+        let usage = self.expanded_cards.usage(index);
+        let name = div()
+            .flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD)
+            .child(c.name.clone());
+        let mut line = div().flex().gap_2().items_center().h(px(23.))
+            .child(div().size(px(6.)).flex_none().rounded_full()
+                .bg(rgb(if running { ui().success } else { ui().muted })));
+        line = if usage.is_some() {
+            line.child(name.id(("inspect", index)).cursor_pointer()
+                .hover(|d| d.text_color(rgb(ui().accent)))
+                .on_click(cx.listener(move |s, _, _, cx| s.inspect_container(index, cx))))
+        } else {
+            line.child(name)
+        };
         let mut row = div()
             .flex_none()
             .py_2()
+            .px_1()
             .border_b_1()
             .border_color(rgb(ui().border))
+            .when(linked, |d| d.bg(rgb(ui().active)).rounded_md())
             .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(c.name.clone()),
-                    )
-                    .child(small(format!("{} · {}", c.engine, c.state())))
+                line.child(small(if running { c.engine.clone() } else {
+                        format!("{} · {}", c.engine, c.state())
+                    }))
                     .when(running && available, |d| {
                         d.child(
                             div()
@@ -40,7 +47,7 @@ impl Desk {
                                 .text_color(rgb(ui().accent))
                                 .child("进入 ↗")
                                 .on_click(cx.listener(move |s, _, _, cx| {
-                                    s.launch(&host, Some(target.clone()), true);
+                                    s.launch(&host, Some(target.clone()), false);
                                     cx.notify()
                                 })),
                         )
@@ -50,8 +57,11 @@ impl Desk {
                             div()
                                 .id(SharedString::from(format!("manage-{key}")))
                                 .cursor_pointer()
-                                .text_color(rgb(ui().accent))
-                                .child(if expanded { "收起" } else { "管理" })
+                                .rounded_sm()
+                                .px_1()
+                                .text_color(rgb(ui().muted))
+                                .hover(|d| d.bg(rgb(ui().hover)))
+                                .child(if expanded { "收起" } else { "···" })
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     s.manage = (!expanded).then(|| key.clone());
                                     cx.notify()
@@ -59,22 +69,21 @@ impl Desk {
                         )
                     }),
             );
-        if running {
-            row = row
-                .child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .child(small(c.usage.clone()))
-                        .child(small(c.mem.clone()))
-                        .child(small(c.percent.clone())),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(rgb(ui().info))
-                        .child(format!("显存  {}", c.vram)),
-                );
+        if running || usage.is_some() {
+            let mut info = div().flex().items_center().justify_between().mt_1().gap_1()
+                .child(small(c.usage.clone()).truncate())
+                .child(small(c.mem.clone()).truncate());
+            info = if let Some(value) = usage {
+                info.child(small(format!("显存 {value}"))
+                    .id(("vram", index)).cursor_pointer().text_color(rgb(ui().accent))
+                    .on_click(cx.listener(move |s, _, _, cx| s.inspect_container(index, cx))))
+            } else {
+                info.child(small(c.percent.clone()))
+            };
+            row = row.child(info);
+            if linked || expanded {
+                row = row.child(small(format!("显存  {}", c.vram)).text_color(rgb(ui().accent)));
+            }
         }
         if expanded && available {
             let mut buttons = div().mt_1().flex().gap_2();

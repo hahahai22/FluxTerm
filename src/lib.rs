@@ -81,6 +81,8 @@ pub struct Session {
     dirty: Arc<AtomicU8>,
     force: bool,
     repaint_pending: bool,
+    // One-based index of the search-owned selection. Zero means no match.
+    find_index: usize,
     pub link: Option<Link>,
     tracking: Option<String>,
     route_dirty: Arc<std::sync::atomic::AtomicBool>,
@@ -255,6 +257,7 @@ impl Session {
             dirty,
             force: true,
             repaint_pending: false,
+            find_index: 0,
             link,
             master: pair.master,
             tracking: None,
@@ -293,6 +296,7 @@ impl Session {
         changed != 0
     }
     pub fn send(&mut self, s: &str) {
+        self.find_index = 0;
         {
             let mut term = self.term.lock();
             if term.selection.take().is_some() || term.grid().display_offset() != 0 {
@@ -335,6 +339,7 @@ impl Session {
             Side::Right
         };
         if clicks != 0 {
+            self.find_index = 0;
             let kind = match clicks {
                 _ if block => SelectionType::Block,
                 1 => SelectionType::Simple,
@@ -347,7 +352,37 @@ impl Session {
         }
     }
     pub fn selected(&self) -> Option<String> {
-        self.term.lock().selection_to_string()
+        visible_selection_text(&self.term.lock())
+    }
+    pub fn has_selection(&self) -> bool {
+        let term = self.term.lock();
+        term.selection.as_ref().is_some_and(|s| s.to_range(&term).is_some())
+    }
+    /// A single logical line, clipped to the viewport. Never query a shell
+    /// history file, observe keystrokes, or copy a concealed cell's contents.
+    pub fn visible_line(&self, row: usize) -> Option<String> {
+        let term = self.term.lock();
+        visible_line_text(&term, row)
+    }
+    /// A new query (step 0) selects the newest result. Positive and negative
+    /// steps cycle through the matches in buffer order, including scrollback.
+    pub fn find_text(&mut self, query: &str, step: i32) -> (usize, usize) {
+        if query.is_empty() || query.chars().any(char::is_control) {
+            self.clear_find();
+            return (0, 0);
+        }
+        let mut term = self.term.lock();
+        let (index, total) = locate_text(&mut term, query, self.find_index, step);
+        self.find_index = index;
+        self.force = true;
+        (index, total)
+    }
+    pub fn clear_find(&mut self) {
+        if self.find_index != 0 {
+            self.term.lock().selection = None;
+            self.find_index = 0;
+            self.force = true;
+        }
     }
     pub fn cursor(&self) -> (usize, usize) {
         let t = self.term.lock();
@@ -470,6 +505,191 @@ impl Session {
             .collect()
     }
 }
+// Visits glyphs in logical text order. Soft wraps continue the same match.
+// Hard breaks and hidden cells are barriers, never part of the query.
+fn visit_cells(term: &Term<Replies>, first: i32, last: i32, mut emit: impl FnMut(char, Point)) {
+    let grid = term.grid();
+    let width = grid.columns();
+    for y in first..=last {
+        let line = Line(y);
+        let row = &grid[line];
+        let wrapped = row[Column(width - 1)].flags.contains(Flags::WRAPLINE);
+        let mut end = width;
+        if !wrapped {
+            while end > 0 {
+                let c = &row[Column(end - 1)];
+                if c.c != ' ' || c.zerowidth().is_some() {
+                    break;
+                }
+                end -= 1;
+            }
+        }
+        for x in 0..end {
+            let cell = &row[Column(x)];
+            if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                continue;
+            }
+            let point = Point::new(line, Column(x));
+            if cell.flags.contains(Flags::HIDDEN) {
+                emit('\0', point);
+                if cell.flags.contains(Flags::WIDE_CHAR) {
+                    emit('\0', point);
+                }
+                continue;
+            }
+            emit(if cell.c.is_control() { ' ' } else { cell.c }, point);
+            if let Some(extra) = cell.zerowidth() {
+                for &ch in extra {
+                    if !ch.is_control() {
+                        emit(ch, point);
+                    }
+                }
+            }
+        }
+        if !wrapped {
+            emit('\n', Point::new(line, Column(width - 1)));
+        }
+    }
+}
+
+fn visible_line_text(term: &Term<Replies>, row: usize) -> Option<String> {
+    let grid = term.grid();
+    if row >= grid.screen_lines() {
+        return None;
+    }
+    let top = -(grid.display_offset() as i32);
+    let bottom = top + grid.screen_lines() as i32 - 1;
+    let wraps = |y| grid[Line(y)][Column(grid.columns() - 1)].flags.contains(Flags::WRAPLINE);
+    let mut first = top + row as i32;
+    let mut last = first;
+    while first > top && wraps(first - 1) {
+        first -= 1;
+    }
+    while last < bottom && wraps(last) {
+        last += 1;
+    }
+    let mut text = String::new();
+    visit_cells(term, first, last, |ch, _| match ch {
+        '\n' => (),
+        '\0' => text.push(' '),
+        _ => text.push(ch),
+    });
+    text.truncate(text.trim_end().len());
+    (!text.is_empty()).then_some(text)
+}
+
+// The library's built-in extraction copies cell contents even when the
+// foreground is concealed with SGR 8. The search dialog also uses this text
+// as its initial query, so never expose the concealed bytes to either UI.
+fn visible_selection_text(term: &Term<Replies>) -> Option<String> {
+    use alacritty_terminal::selection::SelectionType;
+    let selection = term.selection.as_ref()?;
+    let range = selection.to_range(term)?;
+    let lines = range.start.line.0..=range.end.line.0;
+    let grid = term.grid();
+    if !lines.clone().any(|y| {
+        let row = &grid[Line(y)];
+        (0..grid.columns()).any(|x| row[Column(x)].flags.contains(Flags::HIDDEN))
+    }) {
+        return term.selection_to_string();
+    }
+    let mut text = String::new();
+    for y in lines {
+        visit_cells(term, y, y, |ch, point| {
+            if ch != '\n' && range.contains(point) {
+                text.push(if ch == '\0' { ' ' } else { ch });
+            }
+        });
+        let wrapped = grid[Line(y)][Column(grid.columns() - 1)].flags.contains(Flags::WRAPLINE);
+        if y < range.end.line.0 && (selection.ty == SelectionType::Block || !wrapped) {
+            text.push('\n');
+        }
+    }
+    if selection.ty == SelectionType::Lines {
+        text.push('\n');
+    }
+    Some(text)
+}
+
+fn locate_text(term: &mut Term<Replies>, query: &str, previous: usize, step: i32) -> (usize, usize) {
+    use alacritty_terminal::{
+        index::Side,
+        selection::{Selection, SelectionType},
+    };
+    term.selection = None;
+    let pattern: Vec<_> = query.chars().map(|ch| ch.to_ascii_lowercase()).collect();
+    if pattern.is_empty() {
+        return (0, 0);
+    }
+    // KMP plus a ring of grid coordinates. Memory is proportional to the query
+    // even if the terminal contains one huge wrapped line or millions of hits.
+    let n = pattern.len();
+    let mut prefix = vec![0usize; n];
+    for i in 1..n {
+        let mut j = prefix[i - 1];
+        while j > 0 && pattern[i] != pattern[j] {
+            j = prefix[j - 1];
+        }
+        if pattern[i] == pattern[j] {
+            j += 1;
+        }
+        prefix[i] = j;
+    }
+    let mut points = vec![Point::new(Line(0), Column(0)); n];
+    let mut slot = 0;
+    let mut matched = 0;
+    let mut total = 0;
+    let mut first = None;
+    let mut last = None;
+    let mut chosen = None;
+    let wanted = match step.signum() {
+        1 if previous != 0 => previous + 1,
+        -1 => previous.saturating_sub(1),
+        _ => 0,
+    };
+    let top = term.grid().topmost_line().0;
+    let height = term.grid().screen_lines() as i32;
+    visit_cells(term, top, height - 1, |ch, point| {
+        let ch = ch.to_ascii_lowercase();
+        points[slot] = point;
+        slot += 1;
+        if slot == n {
+            slot = 0;
+        }
+        while matched != 0 && ch != pattern[matched] {
+            matched = prefix[matched - 1];
+        }
+        if ch == pattern[matched] {
+            matched += 1;
+        }
+        if matched == n {
+            total += 1;
+            last = Some((total, points[slot], point));
+            if total == 1 {
+                first = last;
+            }
+            if total == wanted {
+                chosen = last;
+            }
+            matched = 0;
+        }
+    });
+    let fallback = if wanted > total && step > 0 { first } else { last };
+    let Some((index, start, end)) = chosen.or(fallback) else {
+        return (0, 0);
+    };
+    let current = -(term.grid().display_offset() as i32);
+    if start.line.0 < current || end.line.0 >= current + height {
+        let target = (start.line.0 - height / 3).max(end.line.0 - height + 1)
+            .min(start.line.0).clamp(top, 0);
+        term.scroll_display(Scroll::Delta(current - target));
+    }
+    let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
+    selection.update(end, Side::Right);
+    term.selection = Some(selection);
+    (index, total)
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         if !self.ended {
@@ -623,5 +843,57 @@ mod performance {
             "20000 lines + UTF8: {:?}, extra character redraws {n} row(s)",
             start.elapsed()
         )
+    }
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+
+    fn terminal(width: usize, height: usize, output: &str) -> Term<Replies> {
+        let mut term = Term::new(Config::default(), &Size(width, height), Replies(mpsc::channel().0));
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, output.as_bytes());
+        term
+    }
+
+    #[test]
+    fn literal_utf8_search_and_wraparound() {
+        let mut term = terminal(12, 3, "gpu:算子\r\nplain\r\nabc\r\nGPU:算子\r\ntail");
+        assert_eq!(locate_text(&mut term, "GPU:算子", 0, 0), (2, 2));
+        assert_eq!(term.selection_to_string().as_deref(), Some("GPU:算子"));
+        assert_eq!(locate_text(&mut term, "gpu:算子", 2, 1), (1, 2));
+        assert!(term.grid().display_offset() > 0);
+        assert_eq!(term.selection_to_string().as_deref(), Some("gpu:算子"));
+        assert_eq!(locate_text(&mut term, "gpu:算子", 1, -1), (2, 2));
+        assert_eq!(locate_text(&mut term, "abcGPU", 0, 0), (0, 0));
+        assert!(term.selection.is_none());
+    }
+
+    #[test]
+    fn search_and_copy_soft_wraps_and_combining_marks() {
+        let mut term = terminal(8, 4, "xxGeMM算子 a\u{301}\r\naaab");
+        assert_eq!(visible_line_text(&term, 1).as_deref(), Some("xxGeMM算子 a\u{301}"));
+        assert_eq!(visible_line_text(&term, 4), None);
+        assert_eq!(locate_text(&mut term, "GEMM算子 a\u{301}", 0, 0), (1, 1));
+        assert_eq!(term.selection_to_string().as_deref(), Some("GeMM算子 a\u{301}"));
+        assert_eq!(locate_text(&mut term, "aab", 0, 0), (1, 1));
+        assert_eq!(term.selection_to_string().as_deref(), Some("aab"));
+    }
+
+    #[test]
+    fn hidden_cells_are_not_searchable_or_copied() {
+        let mut term = terminal(32, 3, "echo \x1b[8msecret秘密\x1b[0m end");
+        assert_eq!(locate_text(&mut term, "secret", 0, 0), (0, 0));
+        assert_eq!(locate_text(&mut term, "秘密", 0, 0), (0, 0));
+        let text = visible_line_text(&term, 0).unwrap();
+        assert_eq!(text.split_whitespace().collect::<Vec<_>>(), ["echo", "end"]);
+        assert!(!text.chars().any(char::is_control));
+        assert_eq!(visible_line_text(&term, 2), None);
+        use alacritty_terminal::{index::Side, selection::{Selection, SelectionType}};
+        term.selection = Some(Selection::new(
+            SelectionType::Lines, Point::new(Line(0), Column(0)), Side::Left,
+        ));
+        assert_eq!(visible_selection_text(&term).unwrap().trim_end(), text);
     }
 }

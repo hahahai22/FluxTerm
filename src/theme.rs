@@ -7,8 +7,13 @@ pub type Palette = [u32; 12];
 const LABELS: [&str; 12] = [
     "背景", "正文", "强调", "光标", "黑", "红", "绿", "黄", "蓝", "紫", "青", "白",
 ];
-const NAMES: [&str; 6] = ["深海", "暮紫", "松林", "琥珀", "纸白", "晨雾"];
-const PRESETS: [Palette; 6] = [
+const NAMES: [&str; 8] = ["深海", "暮紫", "松林", "琥珀", "纸白", "晨雾", "深空", "墨黑"];
+const DEFAULT: usize = 6;
+const CUSTOM: usize = PRESETS.len();
+// Keep v1 file IDs stable. Slot 6 remains the user's custom palette.
+const WIRE: [usize; 9] = [0, 1, 2, 3, 4, 5, 7, 8, 6];
+const ORDER: [usize; 8] = [DEFAULT, 1, 7, 4, 0, 2, 3, 5];
+const PRESETS: [Palette; 8] = [
     [
         0x0b1018, 0xd8dfeb, 0x70e1c3, 0x6be6c3, 0x545e70, 0xff7d88, 0x79dfb0, 0xf8cd79, 0x82adff,
         0xd6a5ff, 0x70dbe4, 0xe1e7ef,
@@ -33,7 +38,20 @@ const PRESETS: [Palette; 6] = [
         0xf2f6fc, 0x1c2b42, 0x195ac3, 0x2355c4, 0x202838, 0xb02243, 0x166a46, 0x8d5200, 0x185cc8,
         0x713bbb, 0x056977, 0x53657c,
     ],
+    [
+        0x0e1117, 0xe3e8f4, 0x91acff, 0x91acff, 0x79869d, 0xff8f91, 0x65dab4, 0xf6bf7d,
+        0x91acff, 0xc3a3fc, 0x75d6e7, 0xe3e8f4,
+    ],
+    [
+        0x090909, 0xebebeb, 0xb9dfa2, 0xdfebb5, 0x858585, 0xf58b8f, 0x94dcca, 0xf2c585,
+        0x8db3fe, 0xd1a7ec, 0x7acedd, 0xe9e9e9,
+    ],
 ];
+fn neighbor(index: usize, left: bool) -> usize {
+    let n = ORDER.len();
+    let at = ORDER.iter().position(|&i| i == index).unwrap_or(if left { 0 } else { n - 1 });
+    ORDER[(at + if left { n - 1 } else { 1 }) % n]
+}
 pub fn mix(a: u32, b: u32, p: u32) -> u32 {
     let channel = |s: u32| ((((a >> s) & 255) * (100 - p) + ((b >> s) & 255) * p) / 100) << s;
     channel(16) | channel(8) | channel(0)
@@ -86,7 +104,10 @@ impl Ui {
     fn from_palette(p: Palette) -> Self {
         let [bg, fg, accent, ..] = p;
         let tint = |n| mix(bg, fg, n);
-        let [danger, warning, success, info] = if contrast(bg) == 0 {
+        let space = bg == PRESETS[DEFAULT][0] && fg == PRESETS[DEFAULT][1];
+        let [danger, warning, success, info] = if space {
+            [0xff8f91, 0xf6bf7d, 0x65dab4, 0xc3a3fc]
+        } else if contrast(bg) == 0 {
             [0xb32639, 0x915400, 0x007449, 0x255aac]
         } else {
             [0xff948b, 0xf5ca7d, 0x75e4ad, 0xa8c7ff]
@@ -95,14 +116,14 @@ impl Ui {
             bg,
             fg,
             accent,
-            panel: tint(4),
-            bar: tint(6),
-            popup: tint(7),
-            raised: tint(10),
-            hover: mix(bg, accent, 14),
-            active: mix(bg, accent, 22),
-            border: tint(17),
-            muted: tint(74),
+            panel: if space { 0x151921 } else { tint(4) },
+            bar: if space { 0x151921 } else { tint(5) },
+            popup: if space { 0x191e28 } else { tint(6) },
+            raised: if space { 0x202632 } else { tint(9) },
+            hover: if space { 0x202632 } else { mix(bg, accent, 12) },
+            active: mix(tint(4), accent, 12),
+            border: if space { 0x292f3b } else { tint(15) },
+            muted: if space { 0xa0abc1 } else { tint(72) },
             info,
             warning,
             danger,
@@ -113,7 +134,7 @@ impl Ui {
 }
 // GPUI evaluates hover and drag styles on the window thread. Cache all derived
 // values here so no per-glyph color calculations are needed for the chrome.
-thread_local! {static UI:Cell<Ui>=Cell::new(Ui::from_palette(PRESETS[0]));}
+thread_local! {static UI:Cell<Ui>=Cell::new(Ui::from_palette(PRESETS[DEFAULT]));}
 pub fn ui() -> Ui {
     UI.get()
 }
@@ -125,7 +146,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            index: 0,
+            index: DEFAULT,
             custom: None,
         }
     }
@@ -141,7 +162,7 @@ impl Settings {
             .get(self.index)
             .copied()
             .or(self.custom)
-            .unwrap_or(PRESETS[0])
+            .unwrap_or(PRESETS[DEFAULT])
     }
     fn path() -> io::Result<PathBuf> {
         Ok(std::env::home_dir()
@@ -149,7 +170,7 @@ impl Settings {
             .join(".fluxterm/theme"))
     }
     fn encode(self) -> String {
-        let mut line = format!("v1 {}", self.index);
+        let mut line = format!("v1 {}", WIRE[self.index]);
         if let Some(p) = self.custom {
             for c in p {
                 line.push_str(&format!(" {c:06X}"))
@@ -163,7 +184,8 @@ impl Settings {
         if it.next()? != "v1" {
             return None;
         }
-        let index = it.next()?.parse::<usize>().ok()?;
+        let wire = it.next()?.parse::<usize>().ok()?;
+        let index = WIRE.iter().position(|&id| id == wire)?;
         let colors = it.map(hex).collect::<Option<Vec<_>>>()?;
         let custom = if colors.is_empty() {
             None
@@ -174,7 +196,7 @@ impl Settings {
             }
             Some(p)
         };
-        if index > PRESETS.len() || index == PRESETS.len() && custom.is_none() {
+        if index == CUSTOM && custom.is_none() {
             return None;
         }
         Some(Self { index, custom })
@@ -205,6 +227,7 @@ impl Settings {
 }
 pub struct Editor {
     original: Settings,
+    original_size: u8,
     field: usize,
     input: String,
     selected: bool,
@@ -215,6 +238,7 @@ impl Desk {
         self.ime.clear();
         self.editor = Some(Editor {
             original: self.theme,
+            original_size: self.font_size,
             field: 0,
             input: format!("{:06X}", self.theme.palette()[0]),
             selected: true,
@@ -264,7 +288,7 @@ impl Desk {
         let mut p = self.theme.palette();
         if e.field == 0 && contrast(c) != contrast(p[0]) {
             // Rebase on a matching light/dark palette to keep the editor legible.
-            p = PRESETS[if contrast(c) == 0 { 5 } else { 0 }]
+            p = PRESETS[if contrast(c) == 0 { 5 } else { DEFAULT }]
         }
         p[e.field] = c;
         if !valid(p) {
@@ -290,6 +314,7 @@ impl Desk {
             }
         } else {
             self.theme = e.original;
+            self.font_size = e.original_size;
             self.repaint_theme()
         }
         self.editor = None
@@ -320,8 +345,7 @@ impl Desk {
                 self.field(i)
             }
             "left" | "right" => {
-                let n = PRESETS.len();
-                self.preset((self.theme.index + if k.key == "left" { n - 1 } else { 1 }) % n)
+                self.preset(neighbor(self.theme.index, k.key == "left"))
             }
             _ => {
                 if !cmd {
@@ -354,13 +378,16 @@ impl Desk {
                     .items_center()
                     .justify_between()
                     .mb_3()
-                    .child(div().text_size(px(17.)).child("主题与配色"))
+                    .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).child("外观与字号"))
                     .child(
                         div()
                             .id("dismiss-theme")
                             .cursor_pointer()
                             .px_2()
                             .text_size(px(18.))
+                            .rounded_md()
+                            .text_color(rgb(u.muted))
+                            .hover(|d| d.bg(rgb(ui().hover)).text_color(rgb(ui().fg)))
                             .child("×")
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.finish_theme(false);
@@ -368,13 +395,14 @@ impl Desk {
                             })),
                     ),
             );
-        for r in 0..2 {
+        let cols = if w < 516. { 2 } else { 4 };
+        for group in ORDER.chunks(cols) {
             let mut row = div().flex().gap_2().mb_2();
-            for i in r * 3..r * 3 + 3 {
+            for &i in group {
                 let palette = PRESETS[i];
                 let mut sample = div().flex().gap_1().mt_2();
-                for c in &palette[5..11] {
-                    sample = sample.child(div().w(px(15.)).h(px(5.)).rounded_sm().bg(rgb(*c)))
+                for k in [2, 6, 9, 7, 5] {
+                    sample = sample.child(div().flex_1().h(px(8.)).rounded_sm().bg(rgb(palette[k])))
                 }
                 row = row.child(
                     div()
@@ -383,10 +411,11 @@ impl Desk {
                         .min_w_0()
                         .overflow_hidden()
                         .cursor_pointer()
-                        .p_3()
+                        .px_3()
+                        .py_2()
                         .bg(rgb(palette[0]))
                         .rounded_lg()
-                        .border_2()
+                        .border_1()
                         .border_color(rgb(if self.theme.index == i {
                             u.accent
                         } else {
@@ -414,7 +443,28 @@ impl Desk {
             }
             panel = panel.child(row)
         }
-        panel = panel.child(
+        let mut scale = div().flex().items_center().gap_2().mt_2().mb_3()
+            .child("终端字号")
+            .child(div().flex_1())
+            .child(super::small("本次运行"));
+        for (i, (symbol, size)) in [
+            ("−".to_string(), (self.font_size - 1).max(9)),
+            (format!("{} px", self.font_size), 13),
+            ("＋".to_string(), (self.font_size + 1).min(32)),
+        ].into_iter().enumerate() {
+            scale = scale.child(
+                div().id(("font-size", i)).flex().justify_center().items_center()
+                    .w(px(if i == 1 { 64. } else { 28. })).h(px(28.))
+                    .rounded_md().bg(rgb(u.raised)).cursor_pointer()
+                    .hover(|d| d.bg(rgb(ui().active)))
+                    .child(symbol)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.font_size = size;
+                        cx.notify()
+                    })),
+            );
+        }
+        panel = panel.child(scale).child(
             div()
                 .flex()
                 .items_center()
@@ -427,7 +477,7 @@ impl Desk {
                         .id("custom")
                         .cursor_pointer()
                         .text_color(rgb(u.accent))
-                        .child(if self.theme.index == 6 {
+                        .child(if self.theme.index == CUSTOM {
                             "✓ 自定义"
                         } else if self.theme.custom.is_some() {
                             "使用自定义 →"
@@ -435,7 +485,7 @@ impl Desk {
                             "点击下方色值编辑"
                         })
                         .on_click(cx.listener(|s, _, _, cx| {
-                            s.preset(6);
+                            s.preset(CUSTOM);
                             cx.notify()
                         })),
                 ),
@@ -502,7 +552,7 @@ impl Desk {
             .mt_1()
             .child(super::small("快捷色"));
         for (i, c) in [
-            0x0b1018, 0x212132, 0x485c78, 0x96bcff, 0x61dbbc, 0xb0e392, 0xffcb6f, 0xff9284,
+            0x0e1117, 0x212132, 0x485c78, 0x91acff, 0x65dab4, 0xb0e392, 0xffcb6f, 0xff9284,
             0xd2abff, 0xe1e8f4, 0xfffcf4, 0xffffff,
         ]
         .into_iter()
@@ -511,7 +561,7 @@ impl Desk {
             quick = quick.child(
                 div()
                     .id(("swatch", i))
-                    .size(px(19.))
+                    .size(px(((w - 187.) / 12.).clamp(9., 19.)))
                     .rounded_full()
                     .bg(rgb(c))
                     .border_1()
@@ -554,7 +604,8 @@ impl Desk {
                             .text_color(rgb(u.muted))
                             .child("恢复默认")
                             .on_click(cx.listener(|s, _, _, cx| {
-                                s.preset(0);
+                                s.preset(DEFAULT);
+                                s.font_size = 13;
                                 cx.notify()
                             })),
                     )
@@ -579,7 +630,7 @@ impl Desk {
                             .rounded_md()
                             .bg(rgb(u.accent))
                             .text_color(rgb(u.on_accent))
-                            .child("保存主题")
+                            .child("保存")
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.finish_theme(true);
                                 cx.notify()
@@ -598,7 +649,25 @@ impl Desk {
 }
 #[cfg(test)]
 mod tests {
-    use super::{PRESETS, Settings, hex, valid};
+    use super::{CUSTOM, DEFAULT, PRESETS, Settings, hex, neighbor, valid};
+    #[test]
+    fn legacy_ids_and_theme_navigation() {
+        for index in 0..6 {
+            let line = format!("v1 {index}\n");
+            let s = Settings::parse(&line).unwrap();
+            assert_eq!(s.palette(), PRESETS[index]);
+            assert_eq!(s.encode(), line);
+        }
+        let saved = Settings { index: CUSTOM, custom: Some(PRESETS[1]) };
+        assert!(saved.encode().starts_with("v1 6 191729 E6DEF9 "));
+        assert_eq!(Settings::parse(&saved.encode()), Some(saved));
+        assert_eq!(Settings::default().palette()[0], 0x0e1117);
+        assert_eq!(neighbor(DEFAULT, false), 1);
+        assert_eq!(neighbor(CUSTOM, true), 5);
+        for i in 0..PRESETS.len() {
+            assert_eq!(neighbor(neighbor(i, false), true), i);
+        }
+    }
     #[test]
     fn ansi_and_truecolor() {
         use super::super::{Color, NamedColor, ink};
@@ -620,7 +689,7 @@ mod tests {
     fn all_palettes_roundtrip() {
         for (index, p) in PRESETS.into_iter().enumerate() {
             assert!(valid(p));
-            for i in [index, 6] {
+            for i in [index, CUSTOM] {
                 let s = Settings {
                     index: i,
                     custom: Some(p),

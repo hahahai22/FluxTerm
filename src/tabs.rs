@@ -30,6 +30,7 @@ pub(super) struct Menu {
     x: f32,
     y: f32,
     confirm: bool,
+    selected: Option<Action>,
 }
 #[derive(Clone)]
 struct Drag {
@@ -42,7 +43,10 @@ impl Render for Drag {
             .rounded_md()
             .px_3()
             .py_1()
-            .bg(rgb(ui().active))
+            .border_1()
+            .border_color(rgb(ui().accent))
+            .bg(rgb(ui().popup))
+            .shadow_lg()
             .text_color(rgb(ui().accent))
             .text_size(px(13.))
             .child(self.label.clone())
@@ -78,7 +82,7 @@ fn display(host: &str, target: Option<&str>, alias: &str, serial: usize) -> Stri
     }
     name
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Action {
     Rename,
     Copy,
@@ -191,19 +195,33 @@ impl Desk {
         };
         let active = i == self.active;
         let highlighted = self.menu.is_some_and(|m| m.id == id);
+        let u = ui();
         div()
             .id(("session", id))
             .flex()
             .items_center()
             .flex_none()
-            .rounded_md()
-            .bg(rgb(if active {
-                ui().active
-            } else if highlighted {
-                ui().hover
+            .h(px(35.))
+            .pr_1()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(if active {
+                super::theme::mix(u.bar, u.accent, 27)
             } else {
-                ui().raised
+                u.bar
             }))
+            .text_color(rgb(if active { u.fg } else { u.muted }))
+            .bg(rgb(if active {
+                u.active
+            } else if highlighted {
+                u.hover
+            } else {
+                u.bar
+            }))
+            .hover(move |d| {
+                d.text_color(rgb(u.fg))
+                    .bg(rgb(if active { u.active } else { u.hover }))
+            })
             .drag_over::<Drag>(|d, _, _, _| {
                 d.bg(rgb(ui().active))
                     .border_l_2()
@@ -220,6 +238,7 @@ impl Desk {
                         x: f32::from(e.position.x),
                         y: f32::from(e.position.y),
                         confirm: false,
+                        selected: None,
                     });
                     cx.notify()
                 }),
@@ -233,13 +252,16 @@ impl Desk {
                     .cursor_pointer()
                     .pl_3()
                     .pr_1()
-                    .py_1()
+                    .min_w(px(94.))
+                    .h(px(32.))
                     .child(div().flex_none().size(px(7.)).rounded_full().bg(rgb(color)))
                     .child(
                         div()
-                            .max_w(px(245.))
+                            .max_w(px(180.))
+                            .text_size(px(12.5))
+                            .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
                             .truncate()
-                            .child(format!("{}  {label}", i + 1)),
+                            .child(label),
                     )
                     .when(self.panes[i].ended, |d| d.child(super::small(state)))
                     .on_drag(drag, |value, _, _, cx| cx.new(|_| value.clone()))
@@ -256,11 +278,14 @@ impl Desk {
                 div()
                     .id(("close", id))
                     .cursor_pointer()
-                    .px_2()
-                    .py_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(21.))
                     .rounded_md()
-                    .text_size(px(16.))
-                    .hover(|d| d.bg(rgb(0x774149)).text_color(rgb(0xffffff)))
+                    .text_size(px(15.))
+                    .text_color(rgb(u.muted))
+                    .hover(|d| d.bg(rgb(ui().border)).text_color(rgb(ui().fg)))
                     .child("×")
                     .on_click(cx.listener(move |s, _, _, cx| s.close_tab(i, cx))),
             )
@@ -288,7 +313,7 @@ impl Desk {
                 self.retry()
             }
             Action::Close => self.close_tab(i, cx),
-            Action::Others => self.menu = Some(Menu { confirm: true, ..m }),
+            Action::Others => self.menu = Some(Menu { confirm: true, selected: None, ..m }),
             Action::Keep if m.confirm => {
                 self.select(i);
                 let pane = self.panes.remove(i);
@@ -303,16 +328,8 @@ impl Desk {
         }
         cx.notify()
     }
-    pub(super) fn tab_menu(
-        &self,
-        m: Menu,
-        width: f32,
-        height: f32,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let i = self.tab_data.iter().position(|t| t.id == m.id).unwrap();
+    fn tab_choices(&self, m: Menu, i: usize) -> Vec<(Action, &'static str)> {
         let p = &self.panes[i];
-        let (state, color) = self.state(i);
         let following = self.tab_data[i].followed.is_some();
         let mut choices = vec![];
         if m.confirm {
@@ -336,6 +353,46 @@ impl Desk {
                 choices.push((Action::Others, "关闭其他标签…"))
             }
         }
+        choices
+    }
+    pub(super) fn tab_menu_key(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(m) = self.menu else { return };
+        let Some(i) = self.tab_data.iter().position(|t| t.id == m.id) else {
+            self.menu = None;
+            return;
+        };
+        let choices = self.tab_choices(m, i);
+        // Keep identity instead of an index: reconnect may appear while
+        // the menu is open. Enter must never activate a different action.
+        let current = choices.iter().position(|(a, _)| Some(*a) == m.selected);
+        let n = choices.len();
+        let next = match key {
+            "down" => current.map_or(0, |i| (i + 1) % n),
+            "up" => current.map_or(n - 1, |i| (i + n - 1) % n),
+            "enter" => {
+                if let Some(j) = current {
+                    self.run_tab_action(m.id, choices[j].0, cx)
+                }
+                return;
+            }
+            _ => {
+                self.menu = None;
+                return;
+            }
+        };
+        self.menu = Some(Menu { selected: Some(choices[next].0), ..m });
+    }
+    pub(super) fn tab_menu(
+        &self,
+        m: Menu,
+        width: f32,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let i = self.tab_data.iter().position(|t| t.id == m.id).unwrap();
+        let p = &self.panes[i];
+        let (state, color) = self.state(i);
+        let choices = self.tab_choices(m, i);
         let w = 254f32.min((width - 12.).max(1.));
         let mut list = div()
             .id("tab-actions")
@@ -347,6 +404,7 @@ impl Desk {
             .max_h(px((height - 14.).max(60.)))
             .overflow_y_scroll()
             .p_1()
+            .text_size(px(12.5))
             .rounded_lg()
             .shadow_lg()
             .border_1()
@@ -360,10 +418,21 @@ impl Desk {
             .child(
                 div()
                     .px_2()
-                    .py_1()
+                    .py_2()
+                    .mb_1()
                     .border_b_1()
                     .border_color(rgb(ui().border))
-                    .child(div().truncate().text_color(rgb(color)).child(state))
+                    .child(
+                        div().flex().items_center().gap_2()
+                            .child(div().size(px(7.)).rounded_full().bg(rgb(color)))
+                            .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(state))
+                            .child(div().flex_1())
+                            .when(i < 9, |d| d.child(super::small(if cfg!(target_os = "macos") {
+                                format!("⌘ {}", i + 1)
+                            } else {
+                                format!("Ctrl Shift {}", i + 1)
+                            }))),
+                    )
                     .child(
                         super::small(display(
                             &p.host,
@@ -385,18 +454,39 @@ impl Desk {
                     }),
             );
         for (ix, (act, text)) in choices.into_iter().enumerate() {
+            if matches!(act, Action::Close) {
+                list = list.child(div().flex_none().mt_1().mb_1().h(px(1.)).bg(rgb(ui().border)));
+            }
+            let symbol = match act {
+                Action::Rename => "Aa",
+                Action::Copy => "⧉",
+                Action::Duplicate | Action::New => "＋",
+                Action::Split => "◫",
+                Action::Retry => "↻",
+                Action::Close | Action::Others | Action::Keep => "×",
+                Action::Cancel => "←",
+            };
             list = list.child(
                 div()
                     .id(("tab-action", ix))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(31.))
                     .flex_none()
                     .cursor_pointer()
                     .px_2()
                     .py_1()
                     .rounded_md()
                     .hover(|d| d.bg(rgb(ui().hover)))
+                    .when(m.selected == Some(act), |d| d.bg(rgb(ui().active)))
                     .when(matches!(act, Action::Close | Action::Keep), |d| {
                         d.text_color(rgb(ui().danger))
                     })
+                    .child(
+                        div().w(px(18.)).text_size(px(12.))
+                            .text_color(rgb(ui().muted)).child(symbol),
+                    )
                     .child(text)
                     .on_click(cx.listener(move |s, _, _, cx| s.run_tab_action(m.id, act, cx))),
             )

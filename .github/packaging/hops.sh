@@ -19,12 +19,11 @@ for node in lab compute; do
     import -window root /tmp/Lab.png
     check_title "$node"
   else
-    xdotool mousemove --window "$win" 940 244 click 1
     xdotool mousemove 25 25
     sleep .6
     import -window root /tmp/Compute.png
     check_title "$node"
-    xdotool mousemove --window "$win" 1135 72 click 1
+    xdotool mousemove --window "$win" 1193 765 click 1
     xdotool mousemove 25 25
     sleep 4
     import -window root /tmp/Compact.png

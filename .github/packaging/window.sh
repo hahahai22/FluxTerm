@@ -27,15 +27,14 @@ for i in {1..5}; do
       xdotool type --delay 8 'docker top fluxterm-demo -eo pid,comm'
       xdotool key Return
       sleep 1
-      xdotool mousemove --window "$win" 940 218 click 1
       xdotool mousemove 25 25
       sleep 2
       import -window root /tmp/Ownership.png
-      xdotool mousemove --window "$win" 940 322 click 1
+      xdotool mousemove --window "$win" 940 319 click 1
       xdotool mousemove 25 25
       sleep 2
       import -window root /tmp/TwoCards.png
-      xdotool mousemove --window "$win" 1204 22 click 1
+      xdotool key ctrl+shift+y
       xdotool mousemove 25 25
       sleep 1
       import -window root /tmp/Themes.png
@@ -65,7 +64,7 @@ for i in {1..5}; do
       import -window root /tmp/Rename.png
       xdotool key Return
       sleep .8
-      xdotool mousemove --window "$win" 1168 625 click 1
+      xdotool mousemove --window "$win" 1160 618 click 1
       sleep 2
       xdotool getwindowname "$win"
       xdotool mousemove --window "$win" 316 24 mousedown 1

@@ -97,6 +97,7 @@ impl EntityInputHandler for Desk {
                 self.replace_name = false;
             }
             s.push_str(text);
+            self.edit_changed(cx);
             cx.notify()
         } else if !text.is_empty() {
             self.panes[self.active].send(text)

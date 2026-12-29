@@ -322,8 +322,9 @@ impl Snapshot {
             }
         }
         drop(by_name);
-        crate::ownership::attach(&mut a, log);
+        // Owner links use snapshot-local indices, so finalize the list first.
         a.containers.sort_by_key(|c| c.status != "running");
+        crate::ownership::attach(&mut a, log);
         a.cpu = cpu;
         a.cores = format!("{cores} 逻辑核");
         a.load = format!("负载 {load}");
