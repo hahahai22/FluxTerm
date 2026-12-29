@@ -1,6 +1,9 @@
 name: Check published Linux window
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/packaging/window.sh', '.github/packaging/demo.sh']
   workflow_run:
     workflows: ['FluxTerm desktop release']
     types: [completed]

@@ -9,7 +9,7 @@ cleanup(){
   rm -rf "$temp"
 }
 trap cleanup EXIT
-for f in /bin/dash /bin/sleep $(ldd /bin/sleep /bin/dash | awk '{for(i=1;i<=NF;i++) if($i~/^\//) print $i}');do
+for f in /bin/dash /bin/sleep $((ldd /bin/sleep; ldd /bin/dash) | awk '{for(i=1;i<=NF;i++) if($i~/^\//) print $i}');do
   mkdir -p "$temp/root$(dirname "$f")"
   cp -L "$f" "$temp/root$f"
 done
