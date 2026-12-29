@@ -709,7 +709,7 @@ impl Desk {
         } else if self.paused || !self.visible {
             "已暂停"
         } else if self.stats.is_none() && host != "local" {
-            "等待登录"
+            if self.tab_data[self.active].ready || cfg!(windows) { "采集中" } else { "等待登录" }
         } else if self.stats.as_ref().is_some_and(|s| !s.error.is_empty()) {
             "重试中"
         } else {
@@ -741,7 +741,13 @@ impl Desk {
                             .text_size(px(14.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(ui().accent))
-                            .child(host.clone()),
+                            .child(if host == "local" {
+                                "local · 本机".to_string()
+                            } else if let Some(a) = self.stats.as_ref().filter(|a| !a.node.is_empty() && a.node != host) {
+                                format!("{host} · {}", a.node)
+                            } else {
+                                host.clone()
+                            }),
                     )
                     .child(small(label))
                     .child(
@@ -777,7 +783,7 @@ impl Desk {
             return side.child(
                 small(if self.paused || !self.visible {
                     "监控已暂停"
-                } else if host == "local" {
+                } else if host == "local" || self.tab_data[self.active].ready || cfg!(windows) {
                     "正在采集…"
                 } else {
                     "请在终端完成登录和主机指纹确认。"
@@ -786,9 +792,20 @@ impl Desk {
             );
         };
         if !a.error.is_empty() {
-            return side
-                .child(small(a.error.clone()).mt_3())
-                .child("请检查远端 sh 和 SSH 通道，点击 ↻ 重试");
+            side = side.child(div().mt_3().text_color(rgb(ui().warning))
+                .child(a.error.clone()));
+            if a.node.is_empty() {
+                return side.child(small("将自动重试，也可点 ↻ 刷新"));
+            }
+            side = side.child(small("以下是上次成功的数据 · 暂停容器操作"));
+        }
+        for warning in &a.warnings {
+            side = side.child(div().mt_2().text_color(rgb(ui().warning)).child(warning.clone()));
+        }
+        if host == "local" && a.gpus.is_empty() && a.engines.is_empty() {
+            side = side.child(div().id("monitor-ssh").cursor_pointer().mt_2()
+                .text_color(rgb(ui().accent)).child("正在监控本机 · 新建 SSH 监控会话 ↗")
+                .on_click(cx.listener(|s, _, _, cx| s.open_ssh(cx))));
         }
         let family = |name: &str| {
             if name.starts_with("昇腾") {
@@ -879,7 +896,7 @@ impl Desk {
                     .child(small(a.total.clone())),
             );
         } else {
-            side = side.child(small("未读到加速卡指标"))
+            side = side.child(small("未读到加速卡指标 · 检查驱动及命令路径"))
         }
         side = side
             .child(headline("主机".into(), a.cores.clone()))
@@ -917,8 +934,10 @@ impl Desk {
             side = side.child(self.container_row(c, cx))
         }
         if a.containers.is_empty() {
-            side = side.child(small(if a.engines.is_empty() {
-                "未连接 Docker / Podman，请检查权限"
+            side = side.child(small(if a.engines.is_empty() && a.warnings.iter().any(|w| w.starts_with("docker") || w.starts_with("podman")) {
+                "容器列表暂不可用"
+            } else if a.engines.is_empty() {
+                "未找到 Docker / Podman，请检查命令路径"
             } else {
                 "暂无容器"
             }))
@@ -1427,7 +1446,17 @@ fn main() {
                                         s.feed.as_mut().and_then(|f| f.rx.try_recv().ok())
                                         && s.stats.as_ref() != Some(&info)
                                     {
-                                        s.stats = Some(info);
+                                        if !info.error.is_empty() {
+                                            s.pending = None;
+                                            s.manage = None;
+                                        }
+                                        if !info.error.is_empty()
+                                            && let Some(prev) = s.stats.as_mut().filter(|a| !a.node.is_empty())
+                                        {
+                                            prev.error = info.error;
+                                        } else {
+                                            s.stats = Some(info);
+                                        }
                                         dirty = true
                                     }
                                     if dirty {

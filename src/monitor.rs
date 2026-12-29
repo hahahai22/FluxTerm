@@ -25,6 +25,7 @@ pub struct Snapshot {
     pub containers: Vec<Container>,
     pub notes: Vec<String>,
     pub error: String,
+    pub warnings: Vec<String>,
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Container {
@@ -275,7 +276,12 @@ impl Snapshot {
                         c.percent = value(number(percent), "%", 0);
                     }
                 }
-                ["ERR", e] => a.notes.push(format!("{e} 无法访问")),
+                ["ERR", e] => a.warnings.push(match *e {
+                    "docker timeout" | "podman timeout" => format!("{} 列表查询超时", e.split_whitespace().next().unwrap()),
+                    "docker stats" | "podman stats" => format!("{e} 未返回资源用量"),
+                    "nvidia-smi" => "NVIDIA 指标不可用，请检查驱动与权限".into(),
+                    _ => format!("{e} 无法访问，请检查服务和权限"),
+                }),
                 _ if !l.is_empty() && a.notes.len() < 100 => {
                     a.notes.push(l.chars().take(180).collect())
                 }
@@ -314,10 +320,12 @@ pub async fn sample_via(host: &str, link: Option<&Link>) -> Result<Snapshot> {
         #[cfg(windows)]
         c.creation_flags(0x08000000);
         if let Some(l) = link {
-            c.arg("-S").arg(l.socket());
+            ensure!(l.socket().exists(), "SSH 复用通道已断开，请重连标签");
+            c.arg("-S").arg(l.socket())
+                .args(["-o", "ControlMaster=no", "-o", "ProxyCommand=/usr/bin/false"]);
         }
         c.args([
-            "-T",
+            "-T", "-o", "RemoteCommand=none", "-o", "ClearAllForwardings=yes",
             "-o",
             "BatchMode=yes",
             "-o",
@@ -336,16 +344,19 @@ pub async fn sample_via(host: &str, link: Option<&Link>) -> Result<Snapshot> {
         .stderr(Stdio::piped())
         .spawn()?;
     let mut input = child.stdin.take().unwrap();
-    input.write_all(include_bytes!("../probe.sh")).await?;
-    drop(input);
-    let output = child.wait_with_output().await?;
+    // Drain stdout/stderr concurrently. An SSH refusal can close stdin
+    // before the script is written; retain the original diagnostic.
+    let write = async move { input.write_all(include_bytes!("../probe.sh")).await };
+    let (sent, result) = tokio::join!(write, child.wait_with_output());
+    let output = result?;
     let err = String::from_utf8_lossy(&output.stderr);
     ensure!(
         output.status.success(),
         "采集失败 {} {}",
         output.status,
-        err.trim()
+        err.trim().chars().take(240).collect::<String>()
     );
+    sent?;
     let mut a = Snapshot::parse(&String::from_utf8_lossy(&output.stdout));
     ensure!(
         !a.node.is_empty(),
@@ -375,12 +386,23 @@ impl Feed {
     ) -> Self {
         let (tx, rx) = mpsc::channel(1);
         let task = rt.spawn(async move {
-            if let Some(l) = &link {
-                while !l.socket().exists() {
-                    time::sleep(Duration::from_millis(400)).await;
-                }
-            }
+            let mut misses = 0u32;
             loop {
+                if let Some(l) = &link {
+                    let mut waited = 0;
+                    while !l.socket().exists() {
+                        if waited == 30 {
+                            let s = Snapshot {
+                                error: "未检测到 SSH 复用通道。请完成登录，若已登录请重新打开 SSH 标签。".into(),
+                                ..Default::default()
+                            };
+                            if tx.send(s).await.is_err() { return; }
+                            let _ = wake.try_send(());
+                        }
+                        time::sleep(Duration::from_millis(400)).await;
+                        waited += 1;
+                    }
+                }
                 let s =
                     match time::timeout(Duration::from_secs(20), sample_via(&host, link.as_ref()))
                         .await
@@ -396,12 +418,13 @@ impl Feed {
                         },
                     };
 
+                misses = if s.error.is_empty() { 0 } else { misses.saturating_add(1) };
                 if tx.send(s).await.is_err() {
                     break;
                 }
                 let _ = wake.try_send(());
 
-                time::sleep(Duration::from_secs(10)).await;
+                time::sleep(Duration::from_secs(match misses { 1 => 2, 2 => 5, _ => 10 })).await;
             }
         });
         Self { rx, task }
@@ -410,6 +433,15 @@ impl Feed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn partial_results() {
+        let s = Snapshot::parse("NODE|gpu-02\nERR|docker timeout\nGPU|0|gpu-0|H100|21|256|4096|||");
+        assert_eq!(s.gpus.len(), 1);
+        assert_eq!(s.warnings, ["docker 列表查询超时"]);
+        let s = Snapshot::parse("NODE|gpu-02\nERR|nvidia-smi\nENGINE|docker\nRUN|docker|test|running");
+        assert_eq!(s.containers.len(), 1);
+        assert!(!s.warnings.is_empty());
+    }
     #[test]
     fn metrics() {
         let s = Snapshot::parse(

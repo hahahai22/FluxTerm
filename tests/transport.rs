@@ -38,6 +38,8 @@ fn transport() {
         .block_on(monitor::sample_via(alias, Some(&link)))
         .unwrap();
     assert_eq!(remote.node, snap.node);
+    assert!(remote.models.iter().any(|m| m == "H100"), "{remote:?}");
+    println!("SSH GPU sample verified using only the existing connection");
     if let Ok(id) = std::env::var("FT_TEST_CONTAINER") {
         use monitor::Action::*;
         let name = std::env::var("FT_TEST_NAME").unwrap();

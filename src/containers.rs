@@ -11,7 +11,8 @@ impl Desk {
         let expanded = self.manage.as_ref() == Some(&key);
         let target = (c.engine.clone(), c.name.clone());
         let available =
-            !self.panes[self.active].ended && !self.paused && self.visible && !self.busy;
+            !self.panes[self.active].ended && !self.paused && self.visible && !self.busy
+                && self.stats.as_ref().is_some_and(|a| a.error.is_empty());
         let mut row = div()
             .flex_none()
             .py_2()
@@ -205,7 +206,7 @@ impl Desk {
             || p.ended
             || !self.visible
             || !self.stats.as_ref().is_some_and(|snap| {
-                snap.containers.iter().any(|c| {
+                snap.error.is_empty() && snap.containers.iter().any(|c| {
                     c.engine == item.engine
                         && c.id == item.id
                         && c.name == item.name

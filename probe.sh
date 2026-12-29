@@ -1,10 +1,18 @@
 #!/bin/sh
-export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/rocm/bin:/opt/hyhal/bin:/opt/dtk/bin:/usr/local/Ascend/driver/tools:/usr/local/Ascend/driver/tools/npu-smi:/usr/local/neuware/bin:/usr/local/xpu/bin"
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/nvidia/bin:/usr/local/cuda/bin:/opt/rocm/bin:/opt/hyhal/bin:/opt/dtk/bin:/usr/local/Ascend/driver/tools:/usr/local/Ascend/driver/tools/npu-smi:/usr/local/neuware/bin:/usr/local/xpu/bin"
+if [ -n "${HOME:-}" ]; then PATH="$PATH:$HOME/.local/bin:$HOME/bin:$HOME/.docker/bin"; fi
 export LC_ALL=C
 limited() {
- if command -v timeout >/dev/null; then timeout 5 "$@"; else "$@"; fi
+ # Bound the entire chain even when several vendor CLIs are installed.
+ if command -v timeout >/dev/null; then
+  left=$((deadline - $(date +%s)))
+  if [ "$left" -le 0 ]; then echo "$1: budget exhausted" >&2; return 124; fi
+  [ "$left" -le 5 ] || left=5
+  timeout -k 1 "$left" "$@" </dev/null
+ else "$@" </dev/null; fi
 }
-echo "NODE|$(hostname)"
+deadline=$(( $(date +%s) + 12 ))
+echo "NODE|$(hostname 2>/dev/null || uname -n)"
 if [ -r /proc/stat ]; then
  sample() { awk '/^cpu / {for(i=2;i<=9;i++)s+=$i;printf "%.0f %.0f",s,$5+$6;exit}' /proc/stat; }
  a=$(sample);sleep 0.4;b=$(sample)
@@ -26,7 +34,13 @@ fi
 # raw cgroup paths. All PROC records use MiB and a vendor-scoped device key.
 devices(){
 if command -v nvidia-smi >/dev/null; then
- limited nvidia-smi --query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,power.draw,power.limit,temperature.gpu --format=csv,noheader,nounits | awk -F ', *' 'NF==9{print "GPU|"$1"|"$2"|"$3"|"$4"|"$5"|"$6"|"$7"|"$8"|"$9}'
+ nv=$(limited nvidia-smi --query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,power.draw,power.limit,temperature.gpu --format=csv,noheader,nounits)
+ if printf '%s\n' "$nv" | awk -F ', *' 'NF==9 && $1~/^[0-9]+$/{ok=1;print "GPU|"$1"|"$2"|"$3"|"$4"|"$5"|"$6"|"$7"|"$8"|"$9} END{exit !ok}'; then :
+ else
+  # Older drivers can reject the entire query for a single unsupported field.
+  limited nvidia-smi --query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits |
+  awk -F ', *' 'NF==6 && $1~/^[0-9]+$/{ok=1;print "GPU|"$1"|"$2"|"$3"|"$4"|"$5"|"$6"|||"} END{if(!ok)print "ERR|nvidia-smi"}'
+ fi
  limited nvidia-smi --query-compute-apps=gpu_uuid,pid,used_gpu_memory --format=csv,noheader,nounits 2>/dev/null |
  awk -F ', *' '$2~/^[0-9]+$/ && NF==3{print "APP|"$1"|"$2"|"$3"|0"}'
 fi
@@ -146,6 +160,7 @@ if command -v xpu_smi >/dev/null; then vendor XPU xpu_smi
 else vendor XPU xpu-smi; fi
 vendor MLU cnmon
 }
+cards(){
 devices | awk -F "[|]" '
  $1=="BUS"{bus[$2]=$3;next}
  $1=="RENDER"{render[$2]=$3;next}
@@ -176,16 +191,41 @@ devices | awk -F "[|]" '
   next
  }
  {print}'
-for engine in docker podman; do
- command -v "$engine" >/dev/null || continue
+}
+containers(){
+ engine=$1
+ command -v "$engine" >/dev/null || return 0
  if list=$(limited "$engine" ps -a --no-trunc --format '{{.ID}}|{{.Names}}|{{.State}}'); then
   echo "ENGINE|$engine"
-  [ -n "$list" ] || continue
+  [ -n "$list" ] || return 0
   printf '%s\n' "$list" | awk -v e="$engine" -F '|' 'NF==3{print "BOX|"e"|"$1"|"$2"|"tolower($3)}'
-  printf '%s\n' "$list" | grep -qi '|running$' || continue
+  printf '%s\n' "$list" | grep -qi '|running$' || return 0
   if [ "$engine" = docker ];then fmt='{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}|{{.MemPerc}}'
   else fmt='{{.Name}}|{{.CPU}}|{{.MemUsage}}|{{.MemPerc}}';fi
-  limited "$engine" stats --no-stream --format "$fmt" | awk -v e="$engine" '{print "CTR|"e"|"$0}'
- else echo "ERR|$engine";fi
-done
+  if stats=$(limited "$engine" stats --no-stream --format "$fmt"); then
+   printf '%s\n' "$stats" | awk -v e="$engine" 'NF{print "CTR|"e"|"$0}'
+  else echo "ERR|$engine stats"; fi
+ else
+  case $? in
+   124|137) echo "ERR|$engine timeout";;
+   *) echo "ERR|$engine";;
+  esac
+ fi
+}
+# Isolate output streams (including long process tables) before merging.
+# Restricted, read-only nodes still work without temporary storage.
+umask 077
+work=$(mktemp -d "${TMPDIR:-/tmp}/flux-probe.XXXXXXXX" 2>/dev/null) || work=
+if [ -n "$work" ]; then
+ trap 'rm -f "$work/docker" "$work/podman"; rmdir "$work"' EXIT
+ containers docker >"$work/docker" & docker_job=$!
+ containers podman >"$work/podman" & podman_job=$!
+ cards
+ wait "$docker_job"; wait "$podman_job"
+ cat "$work/docker" "$work/podman"
+else
+ cards
+ (containers docker)
+ (containers podman)
+fi
 exit 0

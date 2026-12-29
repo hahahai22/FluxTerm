@@ -21,6 +21,7 @@ jobs:
         run: |
           rustup toolchain install 1.91.1 --profile minimal
           rustup override set 1.91.1
+          sh tests/partial.sh
           cargo test --locked --no-default-features --lib --test ownership -- --nocapture
       - name: Desktop libraries
         run: |
@@ -36,6 +37,10 @@ jobs:
         run: |
           export BIN="$PWD/target/debug/fluxterm"
           sed -i '/import -window root .*TwoCards.png/a\      source .github/packaging/interaction.sh' .github/packaging/window.sh
+          if ! test -x /usr/sbin/sshd; then sudo apt-get install -y openssh-server; fi
+          sudo mkdir -p /run/sshd
+          sed -i 's/^"\$BIN" >/"$BIN" lab >/' .github/packaging/window.sh
+          sed -i '/^xvfb-run /c FT_SSH_DESKTOP=1 sh tests/ssh.sh' .github/packaging/demo.sh
           bash .github/packaging/demo.sh
           test -s /tmp/Reset.png
       - uses: actions/upload-artifact@v4
