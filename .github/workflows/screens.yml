@@ -1,9 +1,6 @@
 name: Check published Linux window
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/screens.yml', '.github/packaging/window.sh', '.github/packaging/demo.sh']
   workflow_run:
     workflows: ['FluxTerm desktop release']
     types: [completed]
@@ -43,6 +40,9 @@ jobs:
         with:
           name: Desktop
           path: |
+            /tmp/Tabs.png
+            /tmp/Rename.png
+            /tmp/Sorted.png
             /tmp/Ownership.png
             /tmp/TwoCards.png
             /tmp/Terminal.png

@@ -35,6 +35,36 @@ for i in {1..5}; do
       xdotool mousemove 25 25
       sleep 2
       import -window root /tmp/TwoCards.png
+      xdotool mousemove --window "$win" 170 23 click --repeat 2 --delay 105 1
+      sleep .6
+      xdotool type --delay 55 Inference
+      sleep .6
+      import -window root /tmp/Rename.png
+      xdotool key Return
+      sleep .8
+      xdotool mousemove --window "$win" 1168 625 click 1
+      sleep 2
+      xdotool getwindowname "$win"
+      xdotool mousemove --window "$win" 316 24 mousedown 1
+      for x in 301 271 240 214 181; do
+        xdotool mousemove --window "$win" "$x" 24
+        sleep .15
+      done
+      xdotool mouseup 1
+      sleep 1
+      import -window root /tmp/Sorted.png
+      xdotool key ctrl+shift+n
+      sleep 1
+      xdotool type exit
+      xdotool key Return
+      sleep 1
+      xdotool mousemove --window "$win" 420 23 click 1
+      sleep 1
+      xdotool mousemove --window "$win" 172 23 click 3
+      sleep 1
+      import -window root /tmp/Tabs.png
+      xdotool key Escape
+      sleep .5
     fi
     xdotool key ctrl+shift+t
     sleep 2

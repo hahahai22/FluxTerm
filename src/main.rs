@@ -7,6 +7,7 @@ const MONO: &str = "Consolas";
 const MONO: &str = "DejaVu Sans Mono";
 mod containers;
 mod ime;
+mod tabs;
 use alacritty_terminal::vte::ansi::Color;
 use alacritty_terminal::vte::ansi::NamedColor;
 use fluxterm::Session;
@@ -97,7 +98,12 @@ mod tab_tests {
 }
 struct Desk {
     panes: Vec<Session>,
-    rows: Vec<Vec<CachedRow>>,
+    tab_data: Vec<tabs::Tab>,
+    next_id: usize,
+    rename: Option<usize>,
+    replace_name: bool,
+    menu: Option<tabs::Menu>,
+    last_title: String,
     ime: ime::Composition,
     anchor: (f32, f32),
     wheel: f32,
@@ -127,6 +133,9 @@ impl Desk {
     fn open_ssh(&mut self, cx: &mut Context<Self>) {
         self.ime.clear();
         self.error.clear();
+        self.rename = None;
+        self.menu = None;
+        self.replace_name = false;
         self.entry = Some(String::new());
         self.hosts = None;
         self.scan += 1;
@@ -140,7 +149,7 @@ impl Desk {
         cx.spawn(async move |weak, cx| {
             let hosts = task.await;
             let _ = weak.update(cx, |s, cx| {
-                if s.scan == scan && s.entry.is_some() {
+                if s.scan == scan && s.entry.is_some() && s.rename.is_none() {
                     s.hosts = Some(hosts);
                     cx.notify()
                 }
@@ -150,6 +159,8 @@ impl Desk {
         cx.notify()
     }
     fn close_dialog(&mut self, cx: &mut Context<Self>) {
+        self.rename = None;
+        self.replace_name = false;
         self.entry = None;
         self.ime.clear();
         self.error.clear();
@@ -166,7 +177,7 @@ impl Desk {
         let active = self.active;
         let (next, peer) = after_close(active, self.peer, i, self.panes.len());
         self.panes.remove(i);
-        self.rows.remove(i);
+        self.tab_data.remove(i);
         self.active = next;
         self.peer = peer;
         if active == i {
@@ -189,7 +200,8 @@ impl Desk {
             match Session::connect(&p.host, p.target.clone(), self.wake.clone()) {
                 Ok(p) => {
                     self.panes[i] = p;
-                    self.rows[i].clear();
+                    self.tab_data[i].rows.clear();
+                    self.tab_data[i].ready = false;
                     self.stats = None;
                     self.error.clear()
                 }
@@ -213,7 +225,10 @@ impl Desk {
             self.wheel = 0.;
         }
         if self.panes[i].host != self.panes[self.active].host
-            || (i != self.active && self.panes[i].host != "local")
+            || (i != self.active
+                && (self.panes[i].host != "local"
+                    || self.panes[self.active].ended
+                    || self.panes[i].ended))
         {
             self.stats = None;
             self.refresh(i)
@@ -250,7 +265,7 @@ impl Desk {
             Ok(p) => {
                 self.peer = split.then_some(self.active);
                 self.panes.push(p);
-                self.rows.push(Vec::new());
+                self.register_tab();
                 self.select(self.panes.len() - 1);
 
                 self.error.clear();
@@ -261,6 +276,10 @@ impl Desk {
     }
     fn submit_entry(&mut self) {
         if let Some(s) = self.entry.clone() {
+            if self.rename.is_some() {
+                self.save_name(&s);
+                return;
+            }
             match fluxterm::ssh::Endpoint::parse(&s) {
                 Err(e) => self.error = e.to_string(),
                 Ok(_) => self.add(
@@ -283,6 +302,12 @@ impl Desk {
         } else {
             m.control && m.shift
         };
+        if self.menu.is_some() {
+            self.menu = None;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.pending.is_some() {
             cx.stop_propagation();
             if key == "escape" {
@@ -325,6 +350,18 @@ impl Desk {
         }
         if let Some(mut s) = self.entry.take() {
             self.error.clear();
+            if self.rename.is_some() && shortcut && key == "a" {
+                self.replace_name = true;
+                self.entry = Some(s);
+                return;
+            }
+            if self.rename.is_some()
+                && self.replace_name
+                && (key == "backspace" || key == "delete" || (shortcut && key == "v"))
+            {
+                s.clear();
+                self.replace_name = false
+            }
             if shortcut && key == "v" {
                 if let Some(v) = cx.read_from_clipboard().and_then(|x| x.text()) {
                     s.push_str(v.trim())
@@ -334,7 +371,7 @@ impl Desk {
             }
             match key {
                 "escape" => {
-                    self.error.clear();
+                    self.close_dialog(cx);
                     return;
                 }
                 "enter" => {
@@ -346,7 +383,14 @@ impl Desk {
                     s.pop();
                 }
                 _ => {
-                    if let Some(c) = &k.key_char {
+                    if !shortcut
+                        && !m.control
+                        && let Some(c) = &k.key_char
+                    {
+                        if self.replace_name {
+                            s.clear();
+                            self.replace_name = false
+                        }
                         s.push_str(c)
                     }
                 }
@@ -880,10 +924,15 @@ impl Render for Desk {
         } else {
             0.
         };
+        let title = self.title(self.active);
+        if self.last_title != title {
+            w.set_window_title(&format!("{title} — FluxTerm"));
+            self.last_title = title;
+        }
         let mut indices = vec![self.active];
         if let Some(other) = self.peer {
             indices.push(other);
-            indices.sort()
+            indices.sort_by_key(|i| self.tab_data[*i].id)
         }
         let pw = (width - side) / indices.len() as f32;
         let mut bar = div()
@@ -903,48 +952,8 @@ impl Render for Desk {
             .flex_1()
             .overflow_x_scroll()
             .track_scroll(&self.tabs);
-        for (i, p) in self.panes.iter().enumerate() {
-            let label = p.target.as_ref().map(|t| t.1.as_str()).unwrap_or(&p.host);
-            tabs = tabs.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_none()
-                    .rounded_md()
-                    .bg(rgb(if i == self.active { 0x274343 } else { 0x202936 }))
-                    .child(
-                        div()
-                            .id(("tab", i))
-                            .cursor_pointer()
-                            .pl_3()
-                            .pr_2()
-                            .py_1()
-                            .max_w(px(190.))
-                            .truncate()
-                            .child(format!(
-                                "{}  {}{}",
-                                i + 1,
-                                label,
-                                if p.ended { " · 已结束" } else { "" }
-                            ))
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.select(i);
-                                cx.notify()
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id(("close", i))
-                            .cursor_pointer()
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .text_size(px(16.))
-                            .hover(|d| d.bg(rgb(0x774149)).text_color(rgb(0xffffff)))
-                            .child("×")
-                            .on_click(cx.listener(move |s, _, _, cx| s.close_tab(i, cx))),
-                    ),
-            );
+        for i in 0..self.panes.len() {
+            tabs = tabs.child(self.tab_element(i, cx))
         }
         bar = bar.child(tabs);
         bar = bar.child(
@@ -1032,7 +1041,7 @@ impl Render for Desk {
                         cx.notify()
                     }
                 }));
-            let cache = &mut self.rows[i];
+            let cache = &mut self.tab_data[i].rows;
             let reset = cache.len() != p.height();
             if reset {
                 cache.resize_with(p.height(), || ("".into(), Vec::new()))
@@ -1070,7 +1079,10 @@ impl Render for Desk {
         }
         let entity = cx.entity();
         let focus = self.focus.clone();
-        let status = if self.entry.is_some() {
+        let renaming = self.rename_target();
+        let status = if renaming.is_some() {
+            "回车保存    Esc 取消    清空名称可恢复默认".into()
+        } else if self.entry.is_some() {
             "回车连接    Esc 取消    登录密码请在终端提示后输入".into()
         } else if !self.error.is_empty() {
             self.error.clone()
@@ -1121,6 +1133,9 @@ impl Render for Desk {
                 .absolute()
                 .inset_0(),
             )
+            .when_some(self.menu, |root, m| {
+                root.child(self.tab_menu(m, width, height, cx))
+            })
             .when_some(addr, |root, s| {
                 root.child(
                     div()
@@ -1142,7 +1157,11 @@ impl Render for Desk {
                                         .flex()
                                         .justify_between()
                                         .text_color(rgb(0x7cdec8))
-                                        .child("新建 SSH 连接")
+                                        .child(if renaming.is_some() {
+                                            "重命名标签"
+                                        } else {
+                                            "新建 SSH 连接"
+                                        })
                                         .child(
                                             div()
                                                 .id("dismiss-ssh")
@@ -1164,7 +1183,12 @@ impl Render for Desk {
                                         .rounded_md()
                                         .overflow_hidden()
                                         .whitespace_nowrap()
-                                        .child(if s.is_empty() {
+                                        .when(self.replace_name && !s.is_empty(), |d| {
+                                            d.bg(rgb(0x254654))
+                                        })
+                                        .child(if s.is_empty() && renaming.is_some() {
+                                            "▎输入名称，留空恢复默认".to_string()
+                                        } else if s.is_empty() {
                                             "▎搜索 SSH 别名或输入 user@host:端口".to_string()
                                         } else {
                                             format!("{s}▎")
@@ -1179,13 +1203,20 @@ impl Render for Desk {
                                         } else {
                                             0xffab96
                                         }))
-                                        .child(if self.error.is_empty() {
-                                            "例如  node-08  或  ssh -p 2222 dev@node-08".to_string()
-                                        } else {
-                                            self.error.clone()
-                                        }),
+                                        .child(
+                                            if self.error.is_empty()
+                                                && let Some(i) = renaming
+                                            {
+                                                format!("当前标签　{}", self.title(i))
+                                            } else if self.error.is_empty() {
+                                                "例如  node-08  或  ssh -p 2222 dev@node-08"
+                                                    .to_string()
+                                            } else {
+                                                self.error.clone()
+                                            },
+                                        ),
                                 )
-                                .child(self.host_list(height, cx))
+                                .when(renaming.is_none(), |d| d.child(self.host_list(height, cx)))
                                 .child(
                                     div()
                                         .flex()
@@ -1199,12 +1230,9 @@ impl Render for Desk {
                                                 .px_3()
                                                 .py_1()
                                                 .child("取消")
-                                                .on_click(cx.listener(|s, _, _, cx| {
-                                                    s.entry = None;
-                                                    s.ime.clear();
-                                                    s.error.clear();
-                                                    cx.notify()
-                                                })),
+                                                .on_click(
+                                                    cx.listener(|s, _, _, cx| s.close_dialog(cx)),
+                                                ),
                                         )
                                         .child(
                                             div()
@@ -1215,7 +1243,11 @@ impl Render for Desk {
                                                 .rounded_md()
                                                 .bg(rgb(0x7cdec8))
                                                 .text_color(rgb(0x0b141b))
-                                                .child("连接")
+                                                .child(if renaming.is_some() {
+                                                    "保存"
+                                                } else {
+                                                    "连接"
+                                                })
                                                 .on_click(cx.listener(|s, _, _, cx| {
                                                     s.submit_entry();
                                                     cx.notify()
@@ -1266,8 +1298,43 @@ fn main() {
                 cx.new(move |cx: &mut Context<Desk>| {
                     let focus = cx.focus_handle();
                     w.focus(&focus);
-                    cx.observe_window_activation(w, |_, _, cx| cx.notify())
-                        .detach();
+                    cx.observe_window_activation(w, |s, w, cx| {
+                        if !w.is_window_active() {
+                            s.menu = None
+                        }
+                        cx.notify()
+                    })
+                    .detach();
+                    #[cfg(unix)]
+                    cx.spawn(async move |weak, cx| {
+                        loop {
+                            Timer::after(Duration::from_secs(1)).await;
+                            if weak
+                                .update(cx, |s, cx| {
+                                    let mut changed = false;
+                                    for (p, t) in s.panes.iter().zip(&mut s.tab_data) {
+                                        if p.ended {
+                                            continue;
+                                        }
+                                        if let Some(link) = &p.link {
+                                            let ready = link.socket().exists();
+                                            if ready != t.ready {
+                                                t.ready = ready;
+                                                changed = true
+                                            }
+                                        }
+                                    }
+                                    if changed {
+                                        cx.notify()
+                                    }
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
                     cx.spawn(async move |weak, cx| {
                         while events.recv().await.is_some() {
                             if weak
@@ -1304,7 +1371,12 @@ fn main() {
                     .detach();
                     Desk {
                         panes: vec![pane],
-                        rows: vec![Vec::new()],
+                        tab_data: vec![tabs::Tab::new(0)],
+                        next_id: 1,
+                        rename: None,
+                        replace_name: false,
+                        menu: None,
+                        last_title: String::new(),
                         ime: Default::default(),
                         anchor: (10., 58.),
                         wheel: 0.,

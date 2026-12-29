@@ -9,13 +9,14 @@ cleanup(){
   rm -rf "$temp"
 }
 trap cleanup EXIT
-for f in /bin/sleep $(ldd /bin/sleep | awk '{for(i=1;i<=NF;i++) if($i~/^\//) print $i}');do
+for f in /bin/dash /bin/sleep $(ldd /bin/sleep /bin/dash | awk '{for(i=1;i<=NF;i++) if($i~/^\//) print $i}');do
   mkdir -p "$temp/root$(dirname "$f")"
   cp -L "$f" "$temp/root$f"
 done
 cp "$temp/root/bin/sleep" "$temp/root/bin/prefill"
 cp "$temp/root/bin/sleep" "$temp/root/bin/decode"
-image=$(tar -C "$temp/root" -cf - . | docker import -)
+cp "$temp/root/bin/dash" "$temp/root/bin/sh"
+image=$(tar -C "$temp/root" -cf - . | docker import --change 'ENV PATH=/bin' -)
 cid=$(docker run --network none --name fluxterm-demo -d "$image" /bin/prefill 180)
 docker exec -d "$cid" /bin/decode 180
 sleep 1
