@@ -415,12 +415,25 @@ impl Desk {
             self.entry = Some(s);
             return;
         }
+        // On X11 a shifted symbol can already include Shift in the key name.
+        // Keep Ctrl+_ (readline undo) available on layouts which report it.
+        if shortcut || (!cfg!(target_os = "macos") && m.control && !m.alt) {
+            let next = match key {
+                "=" | "+" | "plus" | "equal" => Some((self.font_size + 1).min(32)),
+                "-" | "minus" => Some((self.font_size - 1).max(9)),
+                "_" | "underscore" if shortcut => Some((self.font_size - 1).max(9)),
+                "0" | ")" | "parenright" => Some(13),
+                _ => None,
+            };
+            if let Some(size) = next {
+                self.font_size = size;
+                cx.notify();
+                return;
+            }
+        }
         let i = self.active;
         if shortcut {
             match key {
-                "=" | "+" | "plus" | "equal" => self.font_size = (self.font_size + 1).min(32),
-                "-" | "_" | "minus" | "underscore" => self.font_size = (self.font_size - 1).max(9),
-                "0" | ")" | "parenright" => self.font_size = 13,
                 "n" => self.add("local", false),
                 "b" => {
                     self.hidden = !self.hidden;

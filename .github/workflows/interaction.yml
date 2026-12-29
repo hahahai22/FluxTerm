@@ -43,6 +43,7 @@ jobs:
         with:
           name: Interaction
           path: |
+            /tmp/Block.png
             /tmp/Word.png
             /tmp/Line.png
             /tmp/Reset.png

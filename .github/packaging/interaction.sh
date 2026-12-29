@@ -1,5 +1,5 @@
 # Sourced by the isolated X11 desktop test after the demo is ready.
-xdotool key --repeat 4 --delay 180 ctrl+shift+equal
+for n in 1 2 3 4; do xdotool key ctrl+equal; sleep .2; done
 sleep 1
 xdotool type --delay 16 'clear; echo "GPU  KERNEL          TIME_US"; echo "0    reduce_sum      12.36"; echo "1    matmul          18.42"'
 xdotool key Return
@@ -17,10 +17,21 @@ import -window root /tmp/Line.png
 xdotool key ctrl+shift+c
 sleep .4
 xclip -selection clipboard -o >/tmp/line
-xdotool key ctrl+shift+0
+sleep .6
+xdotool mousemove --window "$win" 186 95 keydown Alt_L mousedown 1
+sleep .3
+xdotool mousemove --window "$win" 235 120
+sleep .3
+xdotool mouseup 1 keyup Alt_L
+sleep .4
+import -window root /tmp/Block.png
+xdotool key ctrl+shift+c
+sleep .4
+xclip -selection clipboard -o >/tmp/block
+xdotool key ctrl+0
 sleep .8
 import -window root /tmp/Reset.png
-cat /tmp/word /tmp/line
+cat /tmp/word /tmp/line /tmp/block
 grep -Fxq reduce_sum /tmp/word
 grep -Eq '^1 +matmul +18[.]42' /tmp/line
 exit 0
