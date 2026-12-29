@@ -38,7 +38,7 @@ Linux、Windows 下将本文快捷键的 ⌘ 替换为 Ctrl+Shift。
 
 ### SSH 监控排查
 
-- macOS / Linux 的 Bash 和 Zsh 可直接运行 `ssh lab`，再运行 `ssh compute`。每个标签单独跟踪，右栏显示当前主机和跳转路径，退出 SSH 后回到上一层。支持从「＋ SSH」打开的会话继续跳转，最多 16 层。按需使用每层自己的 SSH 配置和身份验证，无需转发私钥或启用 AgentForwarding。
+- macOS / Linux 的 Bash 和 Zsh 可直接运行 `ssh lab`，再运行 `ssh compute`。每个标签单独跟踪，右栏显示当前主机和跳转路径，退出 SSH 后回到上一层。监控采样成功后，默认标签和窗口标题同步更新，手动别名保持不变。分屏和新建同主机会话仍指向初始主机。支持从「＋ SSH」打开的会话继续跳转，最多 16 层。按需使用每层自己的 SSH 配置和身份验证，无需转发私钥或启用 AgentForwarding。
 - 仅接管交互式 ssh。支持常用别名、user@host、-p、-i、-J 等。一次性远端命令及非交互管道沿用系统 SSH。绝对路径、用户已有的 ssh 别名或函数、另开的子 shell、tmux、sudo、容器内的 ssh、Windows 客户端暂不保证跟随。以右栏显示的目标为准。手动进入的 SSH 层只读，容器操作请用「＋ SSH」直接连接最终主机。
 - 集成在临时私有目录中加载一个 ssh 函数，不改动 .ssh/config 或用户启动文件。每一层需要 OpenSSH 的 ControlMaster、可用的 /tmp、允许远程命令及额外会话通道。集成会使用启动命令，依赖 RemoteCommand 的环境请在启动 FluxTerm 前设置 `FLUXTERM_NO_SHELL_INTEGRATION=1` 禁用。SSH 目标不从终端提示符或键盘历史提取。
 - 仅有 CPU 和内存时，展开「设备与采集详情」。远端非交互 SSH 的 PATH 和权限可能不同于登录终端。可用 `ssh -T lab 'hostname; command -v nvidia-smi docker podman; docker ps'` 对照（将 lab 换成别名）。其他厂商换成相应的驱动工具。

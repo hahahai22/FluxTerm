@@ -17,6 +17,9 @@ if [ -d "$scope" ] && [ ! -L "$scope" ] && [ -O "$scope" ] &&
    -o ClearAllForwardings=yes localhost \
    "sh -c 'body=\$(cat); exec sh -c \"\$body\" ft $token \"\$body\" $next'"
   exit $?
+ else
+  echo "SSH control socket unavailable; waiting for login or exit" >&2
+  exit 72
  fi
 fi
 set --

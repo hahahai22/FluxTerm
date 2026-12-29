@@ -4,6 +4,12 @@ type_line() {
   xdotool type --delay 14 "$1"
   xdotool key Return
 }
+check_title() {
+  local title
+  title=$(xdotool getwindowname "$win")
+  echo "SSH desktop title $title"
+  [[ "$title" == "$1 "*FluxTerm ]]
+}
 for node in lab compute; do
   type_line "export PATH=\"\$FT_CONFIG_HOME:\$PATH\"; ssh $node"
   sleep 6
@@ -11,15 +17,18 @@ for node in lab compute; do
   sleep 1
   if [ "$node" = lab ]; then
     import -window root /tmp/Lab.png
+    check_title "$node"
   else
     xdotool mousemove --window "$win" 940 244 click 1
     xdotool mousemove 25 25
     sleep .6
     import -window root /tmp/Compute.png
+    check_title "$node"
   fi
 done
 for name in Returned Local; do
   type_line exit
   sleep 6
   import -window root "/tmp/$name.png"
+  if [ "$name" = Returned ]; then check_title lab; else check_title local; fi
 done

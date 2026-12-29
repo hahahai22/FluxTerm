@@ -228,6 +228,7 @@ impl Desk {
                     self.panes[i] = p;
                     self.tab_data[i].rows.clear();
                     self.tab_data[i].ready = false;
+                    self.tab_data[i].followed = None;
                     self.reset_target();
                     self.error.clear()
                 }
@@ -1486,12 +1487,17 @@ fn main() {
                             if weak
                                 .update(cx, |s, cx| {
                                     let mut dirty = false;
+                                    let mut reroute = false;
                                     for (i, p) in s.panes.iter_mut().enumerate() {
                                         if p.poll_visible(i == s.active || Some(i) == s.peer) {
                                             dirty = true
                                         }
+                                        if p.take_route_change() {
+                                            reroute |= i == s.active;
+                                            dirty |= s.tab_data[i].followed.take().is_some();
+                                        }
                                     }
-                                    if s.panes[s.active].take_route_change() {
+                                    if reroute {
                                         s.reset_target();
                                         s.refresh(s.active);
                                         dirty = true;
@@ -1503,6 +1509,9 @@ fn main() {
                                         s.feed.as_mut().and_then(|f| f.rx.try_recv().ok())
                                         && s.stats.as_ref() != Some(&info)
                                     {
+                                        if info.error.is_empty() {
+                                            s.tab_data[s.active].followed = info.hops.last().cloned();
+                                        }
                                         if info.error.is_empty() && s.stats.as_ref().is_some_and(|a| a.hops != info.hops || a.node != info.node) {
                                             s.revision = s.revision.wrapping_add(1);
                                             s.message.clear();

@@ -7,6 +7,7 @@ use gpui::{prelude::*, *};
 pub(super) struct Tab {
     pub id: usize,
     pub alias: String,
+    pub followed: Option<String>,
     pub rows: Vec<CachedRow>,
     pub ready: bool,
     serial: usize,
@@ -16,6 +17,7 @@ impl Tab {
         Self {
             id,
             alias: String::new(),
+            followed: None,
             rows: Vec::new(),
             ready: false,
             serial: 1,
@@ -109,7 +111,7 @@ impl Desk {
         let p = &self.panes[i];
         let t = &self.tab_data[i];
         display(
-            &p.host,
+            t.followed.as_deref().unwrap_or(&p.host),
             p.target.as_ref().map(|(_, n)| n.as_str()),
             &t.alias,
             t.serial,
@@ -136,6 +138,9 @@ impl Desk {
         let p = &self.panes[i];
         if p.ended {
             return ("已断开", ui().muted);
+        }
+        if self.tab_data[i].followed.is_some() {
+            return ("SSH 跟随中", ui().success);
         }
         if p.host == "local" {
             return ("本机运行中", ui().success);
@@ -308,6 +313,7 @@ impl Desk {
         let i = self.tab_data.iter().position(|t| t.id == m.id).unwrap();
         let p = &self.panes[i];
         let (state, color) = self.state(i);
+        let following = self.tab_data[i].followed.is_some();
         let mut choices = vec![];
         if m.confirm {
             choices.push((Action::Cancel, "取消"));
@@ -315,13 +321,13 @@ impl Desk {
         } else {
             choices.push((Action::Rename, "重命名"));
             if p.host != "local" {
-                choices.push((Action::Copy, "复制连接地址"))
+                choices.push((Action::Copy, if following { "复制初始地址" } else { "复制连接地址" }))
             }
             if p.target.is_some() {
                 choices.push((Action::Duplicate, "新建同容器会话"));
             }
-            choices.push((Action::New, "新建同主机会话"));
-            choices.push((Action::Split, "新建分屏"));
+            choices.push((Action::New, if following { "新建初始主机会话" } else { "新建同主机会话" }));
+            choices.push((Action::Split, if following { "在初始主机分屏" } else { "新建分屏" }));
             if p.ended {
                 choices.push((Action::Retry, "重新连接"))
             }
@@ -367,6 +373,9 @@ impl Desk {
                         ))
                         .truncate(),
                     )
+                    .when_some(self.tab_data[i].followed.as_ref(), |d, dest| {
+                        d.child(super::small(format!("当前目标  {dest}")).truncate())
+                    })
                     .when(m.confirm, |d| {
                         d.child(div().mt_1().text_color(rgb(ui().danger)).child(format!(
                             "保留「{}」，关闭其余 {} 个会话。前台任务可能中断。",
