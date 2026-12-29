@@ -44,7 +44,9 @@ jobs:
             echo "previous=$prior" >> "$GITHUB_OUTPUT"
             if [[ "$part" = macOS ]]; then
               git diff --exit-code "$source" HEAD -- . ':!.github/workflows/macos.yml' ':!.github/rebuild-run'
-              matrix='{"include":[{"runner":"macos-26","platform":"macos"}]}'
+              runner=macos-26
+              if grep -Fxq "$prior macos-15" .github/rebuild-run; then runner=macos-15; fi
+              matrix=$(printf '{"include":[{"runner":"%s","platform":"macos"}]}' "$runner")
               echo "reuse=linux windows" >> "$GITHUB_OUTPUT"
             else
               matrix='{"include":[{"runner":"ubuntu-22.04","platform":"linux"}]}'
@@ -168,3 +170,40 @@ jobs:
           git push origin "$GITHUB_SHA:refs/tags/$tag"
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --title "FluxTerm $tag" --notes-file ../.github/packaging/notes.md "${files[@]}" SHA256SUMS.txt
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url,assets,isDraft --jq '{url,isDraft,files:[.assets[].name]}'
+  preview:
+    needs: version
+    if: needs.version.outputs.reuse == 'linux windows'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ needs.version.outputs.previous }}
+          github-token: ${{ github.token }}
+          name: package-linux
+          path: packages
+      - name: Test theme editing in the matching Linux package
+        env:
+          FT_RUNNER: ${{ runner.environment }}
+        run: |
+          bash .github/packaging/linux-libraries.sh
+          dpkg-deb -x packages/*.deb /tmp/check
+          export BIN=/tmp/check/usr/bin/fluxterm
+          bash .github/packaging/demo.sh
+          test -s /tmp/Restart.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Preview
+          path: |
+            /tmp/Themes.png
+            /tmp/Custom.png
+            /tmp/Violet.png
+            /tmp/Restart.png
+            /tmp/Light.png
+            /tmp/TwoCards.png
+            /tmp/Cancel.png
+            /tmp/view.png
