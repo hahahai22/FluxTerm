@@ -33,7 +33,7 @@ jobs:
           grep -Fx "version=\"$v\"" Cargo.toml
           echo "version=$v" >> "$GITHUB_OUTPUT"
           source=$GITHUB_SHA
-          matrix='{"include":[{"runner":"macos-26","platform":"macos"},{"runner":"ubuntu-22.04","platform":"linux"},{"runner":"windows-2022","platform":"windows"}]}'
+          matrix='{"include":[{"runner":"macos-15","platform":"macos"},{"runner":"ubuntu-22.04","platform":"linux"},{"runner":"windows-2022","platform":"windows"}]}'
           if [[ "$MESSAGE" =~ ^Rebuild[[:space:]](Linux|macOS)[[:space:]]for[[:space:]]run[[:space:]]([0-9]+)$ ]]; then
             part=${BASH_REMATCH[1]}
             prior=${BASH_REMATCH[2]}
@@ -44,7 +44,7 @@ jobs:
             echo "previous=$prior" >> "$GITHUB_OUTPUT"
             if [[ "$part" = macOS ]]; then
               git diff --exit-code "$source" HEAD -- . ':!.github/workflows/macos.yml' ':!.github/rebuild-run'
-              matrix='{"include":[{"runner":"macos-15","platform":"macos"}]}'
+              matrix='{"include":[{"runner":"macos-26","platform":"macos"}]}'
               echo "reuse=linux windows" >> "$GITHUB_OUTPUT"
             else
               matrix='{"include":[{"runner":"ubuntu-22.04","platform":"linux"}]}'

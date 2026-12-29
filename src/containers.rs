@@ -1,3 +1,4 @@
+use super::theme::ui;
 use super::{Desk, small};
 use fluxterm::monitor::{Action, Container, control};
 use gpui::{prelude::*, *};
@@ -15,7 +16,7 @@ impl Desk {
             .flex_none()
             .py_2()
             .border_b_1()
-            .border_color(rgb(0x25303c))
+            .border_color(rgb(ui().border))
             .child(
                 div()
                     .flex()
@@ -35,7 +36,7 @@ impl Desk {
                             div()
                                 .id(SharedString::from(format!("enter-{key}")))
                                 .cursor_pointer()
-                                .text_color(rgb(0x75dabe))
+                                .text_color(rgb(ui().accent))
                                 .child("进入 ↗")
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     s.launch(&host, Some(target.clone()), true);
@@ -48,7 +49,7 @@ impl Desk {
                             div()
                                 .id(SharedString::from(format!("manage-{key}")))
                                 .cursor_pointer()
-                                .text_color(rgb(0x75dabe))
+                                .text_color(rgb(ui().accent))
                                 .child(if expanded { "收起" } else { "管理" })
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     s.manage = (!expanded).then(|| key.clone());
@@ -70,7 +71,7 @@ impl Desk {
                 .child(
                     div()
                         .text_size(px(11.))
-                        .text_color(rgb(0xafcaff))
+                        .text_color(rgb(ui().info))
                         .child(format!("显存  {}", c.vram)),
                 );
         }
@@ -79,9 +80,9 @@ impl Desk {
             for &action in c.actions() {
                 let item = c.clone();
                 let color = if action == Action::Kill {
-                    0xff998e
+                    ui().danger
                 } else {
-                    0xc7d3df
+                    ui().fg
                 };
                 buttons = buttons.child(
                     div()
@@ -95,8 +96,8 @@ impl Desk {
                         .rounded_md()
                         .px_2()
                         .py_1()
-                        .bg(rgb(0x202d3a))
-                        .hover(|d| d.bg(rgb(0x314150)))
+                        .bg(rgb(ui().raised))
+                        .hover(|d| d.bg(rgb(ui().hover)))
                         .text_color(rgb(color))
                         .child(action.label())
                         .on_click(cx.listener(move |s, _, _, cx| {
@@ -137,7 +138,7 @@ impl Desk {
                     .w(px(width))
                     .p(px(18.))
                     .rounded_lg()
-                    .bg(rgb(0x15212c))
+                    .bg(rgb(ui().popup))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
                         "{}容器 {}？",
                         action.label(),
@@ -149,7 +150,7 @@ impl Desk {
                         c.engine,
                         &c.id[..12]
                     ))))
-                    .child(div().mt_2().text_color(rgb(0xffc09b)).child(warning))
+                    .child(div().mt_2().text_color(rgb(ui().warning)).child(warning))
                     .child(
                         div()
                             .flex()
@@ -176,11 +177,17 @@ impl Desk {
                                     .px_3()
                                     .py_1()
                                     .bg(rgb(if action == Action::Start {
-                                        0x75dabe
+                                        ui().accent
                                     } else {
-                                        0xffab96
+                                        ui().danger
                                     }))
-                                    .text_color(rgb(0x10151d))
+                                    .text_color(rgb(super::theme::contrast(
+                                        if action == Action::Start {
+                                            ui().accent
+                                        } else {
+                                            ui().danger
+                                        },
+                                    )))
                                     .child(format!("确认{}", action.label()))
                                     .on_click(cx.listener(|s, _, _, cx| s.run_control(cx))),
                             ),

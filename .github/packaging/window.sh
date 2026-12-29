@@ -35,6 +35,29 @@ for i in {1..5}; do
       xdotool mousemove 25 25
       sleep 2
       import -window root /tmp/TwoCards.png
+      xdotool mousemove --window "$win" 1204 22 click 1
+      xdotool mousemove 25 25
+      sleep 1
+      import -window root /tmp/Themes.png
+      xdotool key Right
+      sleep .6
+      xdotool key Tab Tab
+      xdotool type --delay 90 eda6d9
+      sleep .7
+      import -window root /tmp/Custom.png
+      xdotool key Return
+      sleep 1
+      import -window root /tmp/Violet.png
+      grep -i '^v1 6 191729 E6DEF9 EDA6D9 ' "$HOME/.fluxterm/theme"
+      xdotool key ctrl+shift+y
+      sleep .6
+      xdotool key Left
+      sleep .6
+      import -window root /tmp/Light.png
+      xdotool key Escape
+      sleep .6
+      import -window root /tmp/Cancel.png
+      grep -i '^v1 6 191729 E6DEF9 EDA6D9 ' "$HOME/.fluxterm/theme"
       xdotool mousemove --window "$win" 170 23 click --repeat 2 --delay 105 1
       sleep .6
       xdotool type --delay 55 Inference
@@ -69,6 +92,18 @@ for i in {1..5}; do
     xdotool key ctrl+shift+t
     sleep 2
     import -window root /tmp/Hosts.png
+    if [[ "${FT_DEMO:-}" = 1 ]]; then
+      kill "$pid"
+      wait "$pid" || true
+      "$BIN" >>/tmp/fluxterm.log 2>&1 &
+      pid=$!
+      sleep 5
+      import -window root /tmp/Restart.png
+      for name in Restart Cancel Violet; do
+        convert "/tmp/$name.png" -format '%[hex:p{250,450}]' info: | grep -i '^191729'
+      done
+      convert /tmp/Light.png -format '%[hex:p{250,450}]' info: | grep -i '^F2F6FC'
+    fi
     exit 0
   fi
 done

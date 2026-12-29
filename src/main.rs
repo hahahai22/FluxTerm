@@ -8,53 +8,49 @@ const MONO: &str = "DejaVu Sans Mono";
 mod containers;
 mod ime;
 mod tabs;
+mod theme;
 use alacritty_terminal::vte::ansi::Color;
 use alacritty_terminal::vte::ansi::NamedColor;
 use fluxterm::Session;
 use fluxterm::monitor::{Feed, Snapshot, Wake};
 use gpui::{prelude::*, *};
 use std::time::Duration;
-fn ink(color: Color) -> u32 {
+use theme::ui;
+fn ink(color: Color, palette: &theme::Palette) -> u32 {
     let i = match color {
         Color::Spec(c) => return (c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32,
+        Color::Named(NamedColor::Background) => return palette[0],
         Color::Named(n) => n as usize,
         Color::Indexed(i) => i as usize,
     };
-    let colors = [
-        0x545e70, 0xff7d88, 0x79dfb0, 0xf8cd79, 0x82adff, 0xd6a5ff, 0x70dbe4, 0xe1e7ef,
-    ];
     match i {
-        0..=15 => colors[i % 8],
+        0..=15 => palette[4 + i % 8],
         16..=231 => {
             let k = i - 16;
             let p = [0, 95, 135, 175, 215, 255];
             p[k / 36] * 65536 + p[k / 6 % 6] * 256 + p[k % 6]
         }
         232..=255 => (8 + 10 * (i as u32 - 232)) * 0x10101,
-        _ => 0xd8dfeb,
+        _ => palette[1],
     }
 }
 type CachedRow = (SharedString, Vec<TextRun>);
-fn row(cells: Vec<fluxterm::Glyph>) -> CachedRow {
+fn row(cells: Vec<fluxterm::Glyph>, palette: &theme::Palette, cursor_fg: u32) -> CachedRow {
     let mut text = String::new();
     let mut runs: Vec<TextRun> = vec![];
     for (ch, c, bg, cursor, inverse) in cells {
         text.push(ch);
-        let fg = ink(c);
-        let back = if bg == Color::Named(NamedColor::Background) {
-            0x0b1018
-        } else {
-            ink(bg)
-        };
+        let fg = ink(c, palette);
+        let back = ink(bg, palette);
         let (fg, back) = if cursor {
-            (0x10151d, 0x6be6c3)
+            (cursor_fg, palette[3])
         } else if inverse {
             (back, fg)
         } else {
             (fg, back)
         };
         let color = rgb(fg).into();
-        let background_color = (back != 0x0b1018).then(|| rgb(back).into());
+        let background_color = (back != palette[0]).then(|| rgb(back).into());
         if let Some(r) = runs
             .last_mut()
             .filter(|r| r.color == color && r.background_color == background_color)
@@ -97,6 +93,8 @@ mod tab_tests {
     }
 }
 struct Desk {
+    theme: theme::Settings,
+    editor: Option<theme::Editor>,
     panes: Vec<Session>,
     tab_data: Vec<tabs::Tab>,
     next_id: usize,
@@ -302,6 +300,20 @@ impl Desk {
         } else {
             m.control && m.shift
         };
+        if self.editor.is_some() {
+            self.theme_key(k, cx);
+            return;
+        }
+        if self.entry.is_none()
+            && self.menu.is_none()
+            && self.pending.is_none()
+            && shortcut
+            && (key == "y" || key == ",")
+        {
+            self.open_theme(cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.menu.is_some() {
             self.menu = None;
             cx.stop_propagation();
@@ -493,7 +505,7 @@ impl Desk {
 fn small(s: impl Into<SharedString>) -> Div {
     div()
         .text_size(px(11.))
-        .text_color(rgb(0x96a8be))
+        .text_color(rgb(ui().muted))
         .child(s.into())
 }
 fn headline(title: String, sub: String) -> Div {
@@ -506,7 +518,7 @@ fn headline(title: String, sub: String) -> Div {
         .mb(px(8.))
         .text_size(px(14.))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(0xe5ebf4))
+        .text_color(rgb(ui().fg))
         .child(title)
         .child(small(sub).font_weight(FontWeight::NORMAL))
 }
@@ -517,12 +529,12 @@ fn cells(values: &[String; 5], head: bool) -> Div {
         .items_center()
         .h(px(32.))
         .border_b_1()
-        .border_color(rgb(0x25303c));
+        .border_color(rgb(ui().border));
     for (i, text) in values.iter().enumerate() {
         let color = if head {
-            0x92a5bb
+            ui().muted
         } else {
-            [0x91a6bc, 0x68dfc1, 0xafcaff, 0xdee7f4, 0xdee7f4][i]
+            [ui().muted, ui().accent, ui().info, ui().fg, ui().fg][i]
         };
         row = row.child(
             div()
@@ -535,7 +547,7 @@ fn cells(values: &[String; 5], head: bool) -> Div {
     row
 }
 fn process_panel(card: &fluxterm::ownership::Device) -> Div {
-    let mut d = div().flex_none().px_2().py_1().bg(rgb(0x0c151e));
+    let mut d = div().flex_none().px_2().py_1().bg(rgb(ui().bg));
     if card.owners.is_empty() {
         return d.child(small("未取得进程记录 · 空闲或权限不足"));
     }
@@ -552,13 +564,13 @@ fn process_panel(card: &fluxterm::ownership::Device) -> Div {
                         .min_w_0()
                         .truncate()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0x75dabe))
+                        .text_color(rgb(ui().accent))
                         .child(group.label.clone()),
                 )
                 .child(
                     div()
                         .flex_none()
-                        .text_color(rgb(0xafcaff))
+                        .text_color(rgb(ui().info))
                         .child(group.usage.clone()),
                 ),
         );
@@ -591,7 +603,7 @@ fn measure(label: &str, description: &str, metric: &str) -> Div {
         .justify_between()
         .h(px(34.))
         .border_b_1()
-        .border_color(rgb(0x25303c))
+        .border_color(rgb(ui().border))
         .child(div().w(px(50.)).child(label.to_owned()))
         .child(small(description.to_owned()).flex_1().text_right())
         .child(
@@ -600,7 +612,7 @@ fn measure(label: &str, description: &str, metric: &str) -> Div {
                 .text_right()
                 .text_size(px(14.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(0x68dfc1))
+                .text_color(rgb(ui().accent))
                 .child(metric.to_owned()),
         )
 }
@@ -643,9 +655,14 @@ impl Desk {
                     .py_1()
                     .flex()
                     .justify_between()
-                    .hover(|d| d.bg(rgb(0x243b45)))
+                    .hover(|d| d.bg(rgb(ui().hover)))
                     .child(div().truncate().child(name.clone()))
-                    .child(div().flex_none().text_color(rgb(0x7cdec8)).child("连接 ↗"))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(ui().accent))
+                            .child("连接 ↗"),
+                    )
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.ime.clear();
                         s.entry = Some(name.clone());
@@ -684,7 +701,7 @@ impl Desk {
             .overflow_y_scroll()
             .px(px(15.))
             .pb_4()
-            .bg(rgb(0x111922))
+            .bg(rgb(ui().panel))
             .text_size(px(12.))
             .line_height(px(20.))
             .child(
@@ -694,7 +711,7 @@ impl Desk {
                     .h(px(52.))
                     .flex_none()
                     .border_b_1()
-                    .border_color(rgb(0x283441))
+                    .border_color(rgb(ui().border))
                     .child(
                         div()
                             .flex_1()
@@ -702,7 +719,7 @@ impl Desk {
                             .whitespace_nowrap()
                             .text_size(px(14.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0x73dfc2))
+                            .text_color(rgb(ui().accent))
                             .child(host.clone()),
                     )
                     .child(small(label))
@@ -711,7 +728,7 @@ impl Desk {
                             .id("pause")
                             .cursor_pointer()
                             .px_3()
-                            .text_color(rgb(0x9aacc1))
+                            .text_color(rgb(ui().muted))
                             .child(if self.paused { "▶" } else { "Ⅱ" })
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.paused = !s.paused;
@@ -724,7 +741,7 @@ impl Desk {
                             .id("retry")
                             .cursor_pointer()
                             .text_size(px(16.))
-                            .text_color(rgb(0x9aacc1))
+                            .text_color(rgb(ui().muted))
                             .child("↻")
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.retry();
@@ -810,8 +827,8 @@ impl Desk {
                         cells(&line, false)
                             .id(("gpu", i))
                             .cursor_pointer()
-                            .when(open, |d| d.bg(rgb(0x1a3036)))
-                            .hover(|d| d.bg(rgb(0x203642)))
+                            .when(open, |d| d.bg(rgb(ui().active)))
+                            .hover(|d| d.bg(rgb(ui().hover)))
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 if !s.expanded_cards.remove(&key) {
                                     s.expanded_cards.insert(key.clone());
@@ -855,8 +872,8 @@ impl Desk {
             side = side.child(
                 div()
                     .flex_none()
-                    .text_color(rgb(0xc7d3df))
-                    .bg(rgb(0x202936))
+                    .text_color(rgb(ui().fg))
+                    .bg(rgb(ui().raised))
                     .rounded_md()
                     .p_2()
                     .child(self.message.clone())
@@ -865,7 +882,7 @@ impl Desk {
                             div()
                                 .id("clear-result")
                                 .cursor_pointer()
-                                .text_color(rgb(0x75dabe))
+                                .text_color(rgb(ui().accent))
                                 .child("关闭")
                                 .on_click(cx.listener(|s, _, _, cx| {
                                     s.message.clear();
@@ -890,7 +907,7 @@ impl Desk {
                 .id("details")
                 .mt_4()
                 .cursor_pointer()
-                .text_color(rgb(0x9aaec4))
+                .text_color(rgb(ui().muted))
                 .child(if self.details {
                     "收起详情"
                 } else {
@@ -942,8 +959,8 @@ impl Render for Desk {
             .px_3()
             .h(px(46.))
             .flex_none()
-            .bg(rgb(0x161d28))
-            .child(div().text_color(rgb(0x65e5c2)).child("FLUX  /  TERM  "));
+            .bg(rgb(ui().bar))
+            .child(div().text_color(rgb(ui().accent)).child("FLUX  /  TERM  "));
         let mut tabs = div()
             .id("tabs")
             .flex()
@@ -994,6 +1011,24 @@ impl Render for Desk {
                         cx.notify()
                     })),
             );
+        bar = bar.child(
+            div()
+                .id("theme")
+                .cursor_pointer()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .hover(|d| d.bg(rgb(ui().hover)))
+                .child(div().size(px(10.)).rounded_full().bg(rgb(ui().accent)))
+                .child("主题")
+                .on_click(cx.listener(|s, _, _, cx| s.open_theme(cx))),
+        );
+        let palette = self.theme.palette();
+        let cursor_fg = theme::contrast(palette[3]);
         let mut body = div().flex().flex_1().min_h_0();
         for (column, i) in indices.into_iter().enumerate() {
             let left = pw * column as f32 + 10.;
@@ -1008,7 +1043,11 @@ impl Render for Desk {
                 .overflow_hidden()
                 .p(px(10.))
                 .border_t_2()
-                .border_color(rgb(if i == self.active { 0x61dbb6 } else { 0x293241 }))
+                .border_color(rgb(if i == self.active {
+                    ui().accent
+                } else {
+                    ui().border
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |s, e: &MouseDownEvent, _, cx| {
@@ -1047,7 +1086,7 @@ impl Render for Desk {
                 cache.resize_with(p.height(), || ("".into(), Vec::new()))
             }
             for (y, cells) in p.changed_rows(reset) {
-                cache[y] = row(cells)
+                cache[y] = row(cells, &palette, cursor_fg)
             }
             for (text, runs) in cache.iter() {
                 let line = div().h(px(19.)).flex_none().whitespace_nowrap();
@@ -1108,8 +1147,8 @@ impl Render for Desk {
             .font_family(MONO)
             .text_size(px(13.))
             .line_height(px(19.))
-            .bg(rgb(0x0b1018))
-            .text_color(rgb(0xc7d3df))
+            .bg(rgb(ui().bg))
+            .text_color(rgb(ui().fg))
             .relative()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
@@ -1118,7 +1157,7 @@ impl Render for Desk {
             .child(
                 div()
                     .flex_none()
-                    .bg(rgb(0x1a2734))
+                    .bg(rgb(ui().bar))
                     .px_3()
                     .py_2()
                     .child(status),
@@ -1151,12 +1190,12 @@ impl Render for Desk {
                                 .w(px(panel))
                                 .p(px(18.))
                                 .rounded_lg()
-                                .bg(rgb(0x15212c))
+                                .bg(rgb(ui().popup))
                                 .child(
                                     div()
                                         .flex()
                                         .justify_between()
-                                        .text_color(rgb(0x7cdec8))
+                                        .text_color(rgb(ui().accent))
                                         .child(if renaming.is_some() {
                                             "重命名标签"
                                         } else {
@@ -1168,7 +1207,7 @@ impl Render for Desk {
                                                 .px_2()
                                                 .cursor_pointer()
                                                 .text_size(px(17.))
-                                                .hover(|d| d.text_color(rgb(0xffffff)))
+                                                .hover(|d| d.text_color(rgb(ui().fg)))
                                                 .child("×")
                                                 .on_click(
                                                     cx.listener(|s, _, _, cx| s.close_dialog(cx)),
@@ -1179,12 +1218,12 @@ impl Render for Desk {
                                     div()
                                         .mt(px(14.))
                                         .p(px(10.))
-                                        .bg(rgb(0x0b1018))
+                                        .bg(rgb(ui().bg))
                                         .rounded_md()
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .when(self.replace_name && !s.is_empty(), |d| {
-                                            d.bg(rgb(0x254654))
+                                            d.bg(rgb(ui().active))
                                         })
                                         .child(if s.is_empty() && renaming.is_some() {
                                             "▎输入名称，留空恢复默认".to_string()
@@ -1199,9 +1238,9 @@ impl Render for Desk {
                                         .mt_2()
                                         .text_size(px(12.))
                                         .text_color(rgb(if self.error.is_empty() {
-                                            0x9caebe
+                                            ui().muted
                                         } else {
-                                            0xffab96
+                                            ui().danger
                                         }))
                                         .child(
                                             if self.error.is_empty()
@@ -1241,8 +1280,8 @@ impl Render for Desk {
                                                 .px_3()
                                                 .py_1()
                                                 .rounded_md()
-                                                .bg(rgb(0x7cdec8))
-                                                .text_color(rgb(0x0b141b))
+                                                .bg(rgb(ui().accent))
+                                                .text_color(rgb(ui().on_accent))
                                                 .child(if renaming.is_some() {
                                                     "保存"
                                                 } else {
@@ -1260,14 +1299,17 @@ impl Render for Desk {
             .when_some(self.pending.as_ref(), |root, (c, action)| {
                 root.child(self.confirm_box(c, *action, x, panel, cx))
             })
+            .when(self.editor.is_some(), |root| {
+                root.child(self.theme_panel(width, height, cx))
+            })
             .when(!self.ime.text.is_empty(), |root| {
                 root.child(
                     div()
                         .absolute()
                         .left(px(self.anchor.0.min((width - 180.).max(0.))))
                         .top(px(self.anchor.1))
-                        .bg(rgb(0x284353))
-                        .text_color(rgb(0x8cf8d5))
+                        .bg(rgb(ui().active))
+                        .text_color(rgb(ui().accent))
                         .px_1()
                         .child(self.ime.text.clone()),
                 )
@@ -1370,6 +1412,8 @@ fn main() {
                     })
                     .detach();
                     Desk {
+                        theme: theme::Settings::load(),
+                        editor: None,
                         panes: vec![pane],
                         tab_data: vec![tabs::Tab::new(0)],
                         next_id: 1,

@@ -72,7 +72,7 @@ impl EntityInputHandler for Desk {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending.is_some() || self.menu.is_some() {
+        if self.editor.is_some() || self.pending.is_some() || self.menu.is_some() {
             return;
         }
         self.ime.replace(r, text, sel);
@@ -85,7 +85,7 @@ impl EntityInputHandler for Desk {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending.is_some() || self.menu.is_some() {
+        if self.editor.is_some() || self.pending.is_some() || self.menu.is_some() {
             return;
         }
         let had_mark = !self.ime.text.is_empty();

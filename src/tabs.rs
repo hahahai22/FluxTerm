@@ -1,5 +1,6 @@
 //! Stable tab identities survive drag, close and reconnect. The title is never
 //! used as an SSH destination or container identifier.
+use super::theme::ui;
 use super::{CachedRow, Desk};
 use gpui::{prelude::*, *};
 
@@ -39,8 +40,8 @@ impl Render for Drag {
             .rounded_md()
             .px_3()
             .py_1()
-            .bg(rgb(0x28514d))
-            .text_color(rgb(0x90f3d8))
+            .bg(rgb(ui().active))
+            .text_color(rgb(ui().accent))
             .text_size(px(13.))
             .child(self.label.clone())
     }
@@ -134,18 +135,18 @@ impl Desk {
     fn state(&self, i: usize) -> (&'static str, u32) {
         let p = &self.panes[i];
         if p.ended {
-            return ("已断开", 0x8894a5);
+            return ("已断开", ui().muted);
         }
         if p.host == "local" {
-            return ("本机运行中", 0x71dcb7);
+            return ("本机运行中", ui().success);
         }
         if self.tab_data[i].ready {
-            return ("SSH 已连接", 0x71dcb7);
+            return ("SSH 已连接", ui().success);
         }
         if p.link.is_none() {
-            return ("SSH 运行中 · 未核验登录", 0x86b9fc);
+            return ("SSH 运行中 · 未核验登录", ui().info);
         }
-        ("等待 SSH 登录", 0xefbd74)
+        ("等待 SSH 登录", ui().warning)
     }
     pub(super) fn begin_rename(&mut self, i: usize, cx: &mut Context<Self>) {
         self.menu = None;
@@ -192,14 +193,16 @@ impl Desk {
             .flex_none()
             .rounded_md()
             .bg(rgb(if active {
-                0x274343
+                ui().active
             } else if highlighted {
-                0x313e51
+                ui().hover
             } else {
-                0x202936
+                ui().raised
             }))
             .drag_over::<Drag>(|d, _, _, _| {
-                d.bg(rgb(0x395568)).border_l_2().border_color(rgb(0x7ce1c7))
+                d.bg(rgb(ui().active))
+                    .border_l_2()
+                    .border_color(rgb(ui().accent))
             })
             .on_drop(cx.listener(move |s, drag: &Drag, _, cx| s.move_tab(drag.id, id, cx)))
             .on_mouse_down(
@@ -341,8 +344,8 @@ impl Desk {
             .rounded_lg()
             .shadow_lg()
             .border_1()
-            .border_color(rgb(0x364454))
-            .bg(rgb(0x17222e))
+            .border_color(rgb(ui().border))
+            .bg(rgb(ui().popup))
             .on_mouse_down_out(cx.listener(|s, _, _, cx| {
                 s.menu = None;
                 cx.stop_propagation();
@@ -353,7 +356,7 @@ impl Desk {
                     .px_2()
                     .py_1()
                     .border_b_1()
-                    .border_color(rgb(0x304050))
+                    .border_color(rgb(ui().border))
                     .child(div().truncate().text_color(rgb(color)).child(state))
                     .child(
                         super::small(display(
@@ -365,7 +368,7 @@ impl Desk {
                         .truncate(),
                     )
                     .when(m.confirm, |d| {
-                        d.child(div().mt_1().text_color(rgb(0xffb19c)).child(format!(
+                        d.child(div().mt_1().text_color(rgb(ui().danger)).child(format!(
                             "保留「{}」，关闭其余 {} 个会话。前台任务可能中断。",
                             self.title(i),
                             self.panes.len() - 1
@@ -381,9 +384,9 @@ impl Desk {
                     .px_2()
                     .py_1()
                     .rounded_md()
-                    .hover(|d| d.bg(rgb(0x2a4051)))
+                    .hover(|d| d.bg(rgb(ui().hover)))
                     .when(matches!(act, Action::Close | Action::Keep), |d| {
-                        d.text_color(rgb(0xffaf9d))
+                        d.text_color(rgb(ui().danger))
                     })
                     .child(text)
                     .on_click(cx.listener(move |s, _, _, cx| s.run_tab_action(m.id, act, cx))),
