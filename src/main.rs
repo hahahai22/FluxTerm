@@ -304,7 +304,13 @@ impl Desk {
     fn set_brief(&mut self, brief: bool, cx: &mut Context<Self>) {
         self.brief = brief;
         self.hidden = false;
-        self.reset_target();
+        // Only the sample shape changes. Keep the target revision and
+        // results of container commands that are still running.
+        self.stats = None;
+        self.pending = None;
+        self.manage = None;
+        self.expanded_cards.clear();
+        self.details = false;
         self.refresh(self.active);
         cx.notify()
     }
