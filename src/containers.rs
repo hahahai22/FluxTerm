@@ -12,7 +12,7 @@ impl Desk {
         let target = (c.engine.clone(), c.name.clone());
         let available =
             !self.panes[self.active].ended && !self.paused && self.visible && !self.busy
-                && self.stats.as_ref().is_some_and(|a| a.error.is_empty());
+                && self.stats.as_ref().is_some_and(|a| a.error.is_empty() && a.hops.is_empty());
         let mut row = div()
             .flex_none()
             .py_2()
@@ -206,7 +206,7 @@ impl Desk {
             || p.ended
             || !self.visible
             || !self.stats.as_ref().is_some_and(|snap| {
-                snap.error.is_empty() && snap.containers.iter().any(|c| {
+                snap.error.is_empty() && snap.hops.is_empty() && snap.containers.iter().any(|c| {
                     c.engine == item.engine
                         && c.id == item.id
                         && c.name == item.name
@@ -230,6 +230,7 @@ impl Desk {
         self.busy = true;
         self.message = format!("{label} …");
         self.manage = None;
+        let revision = self.revision;
         let job = self
             .rt
             .spawn(async move { control(&host, link.as_ref(), &item, action).await });
@@ -241,8 +242,10 @@ impl Desk {
             };
             let _ = weak.update(cx, |s, cx| {
                 s.busy = false;
-                s.message = result;
-                s.refresh(s.active);
+                if s.revision == revision {
+                    s.message = result;
+                    s.refresh(s.active);
+                }
                 cx.notify()
             });
         })

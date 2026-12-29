@@ -81,9 +81,31 @@ fn after_close(
     }
     (shift(active), peer.filter(|&n| n != closed).map(shift))
 }
+fn ctrl_char(key: &str) -> Option<char> {
+    match key {
+        "space" | " " | "2" => Some('\0'),
+        "3" => Some('\x1b'),
+        "4" => Some('\x1c'),
+        "5" => Some('\x1d'),
+        "6" => Some('\x1e'),
+        "7" => Some('\x1f'),
+        "8" | "?" => Some('\x7f'),
+        _ => match key.as_bytes() {
+            [b] if b.is_ascii_alphabetic() || (b'@'..=b'_').contains(b) => Some((b & 31) as char),
+            _ => None,
+        },
+    }
+}
 #[cfg(test)]
 mod tab_tests {
-    use super::after_close;
+    use super::{after_close, ctrl_char};
+    #[test]
+    fn control_keys() {
+        assert_eq!(ctrl_char("3"), Some('\x1b'));
+        assert_eq!(ctrl_char("c"), Some('\x03'));
+        assert_eq!(ctrl_char("s"), Some('\x13'));
+        assert_eq!(ctrl_char("1"), None);
+    }
     #[test]
     fn tab_close_preserves_selection() {
         assert_eq!(after_close(2, Some(1), 0, 3), (1, Some(0)));
@@ -121,6 +143,7 @@ struct Desk {
     manage: Option<String>,
     pending: Option<(fluxterm::monitor::Container, fluxterm::monitor::Action)>,
     busy: bool,
+    revision: u64,
     message: String,
     hosts: Option<fluxterm::config::Hosts>,
     scan: u64,
@@ -190,7 +213,7 @@ impl Desk {
             self.ime.clear();
             self.error.clear();
             self.wheel = 0.;
-            self.stats = None;
+            self.reset_target();
             self.refresh(next);
         }
         self.tabs.scroll_to_item(next);
@@ -205,7 +228,7 @@ impl Desk {
                     self.panes[i] = p;
                     self.tab_data[i].rows.clear();
                     self.tab_data[i].ready = false;
-                    self.stats = None;
+                    self.reset_target();
                     self.error.clear()
                 }
                 Err(e) => {
@@ -226,14 +249,7 @@ impl Desk {
             self.entry = None;
             self.error.clear();
             self.wheel = 0.;
-        }
-        if self.panes[i].host != self.panes[self.active].host
-            || (i != self.active
-                && (self.panes[i].host != "local"
-                    || self.panes[self.active].ended
-                    || self.panes[i].ended))
-        {
-            self.stats = None;
+            self.reset_target();
             self.refresh(i)
         }
         if self.peer == Some(i) {
@@ -242,12 +258,23 @@ impl Desk {
         self.active = i;
         self.tabs.scroll_to_item(i);
     }
+    fn reset_target(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.feed = None;
+        self.stats = None;
+        self.pending = None;
+        self.manage = None;
+        self.message.clear();
+        self.expanded_cards.clear();
+        self.details = false;
+    }
     fn refresh(&mut self, i: usize) {
         self.feed = None;
         if self.visible && !self.paused && !self.hidden && !self.panes[i].ended {
             self.feed = Some(Feed::start(
                 self.panes[i].host.clone(),
                 self.panes[i].link.clone(),
+                self.panes[i].tracking().map(str::to_owned),
                 self.wake.clone(),
                 &self.rt,
             ));
@@ -488,8 +515,8 @@ impl Desk {
             p.scroll(if key == "pageup" { 16 } else { -16 });
             return;
         }
-        let v = if m.control && key.len() == 1 {
-            ((key.as_bytes()[0] & 31) as char).to_string()
+        let v = if m.control && (key.len() == 1 || key == "space") {
+            ctrl_char(key).map(|c| c.to_string()).unwrap_or_else(|| key.to_string())
         } else {
             match key {
                 "enter" => "\r",
@@ -499,6 +526,19 @@ impl Desk {
                 "tab" if m.shift => "\x1b[Z",
                 "tab" => "\t",
                 "delete" => "\x1b[3~",
+                "insert" => "\x1b[2~",
+                "f1" => "\x1bOP",
+                "f2" => "\x1bOQ",
+                "f3" => "\x1bOR",
+                "f4" => "\x1bOS",
+                "f5" => "\x1b[15~",
+                "f6" => "\x1b[17~",
+                "f7" => "\x1b[18~",
+                "f8" => "\x1b[19~",
+                "f9" => "\x1b[20~",
+                "f10" => "\x1b[21~",
+                "f11" => "\x1b[23~",
+                "f12" => "\x1b[24~",
                 "home" => "\x1b[H",
                 "end" => "\x1b[F",
                 "pageup" => "\x1b[5~",
@@ -704,6 +744,7 @@ impl Desk {
     fn sidebar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let host = self.panes[self.active].host.clone();
         let ended = self.panes[self.active].ended;
+        let hops = self.stats.as_ref().map_or(&[][..], |a| a.hops.as_slice());
         let label = if ended {
             "会话结束"
         } else if self.paused || !self.visible {
@@ -741,7 +782,10 @@ impl Desk {
                             .text_size(px(14.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(ui().accent))
-                            .child(if host == "local" {
+                            .child(if let Some(last) = hops.last() {
+                                let node = &self.stats.as_ref().unwrap().node;
+                                if node.is_empty() || last == node { last.clone() } else { format!("{last} · {node}") }
+                            } else if host == "local" {
                                 "local · 本机".to_string()
                             } else if let Some(a) = self.stats.as_ref().filter(|a| !a.node.is_empty() && a.node != host) {
                                 format!("{host} · {}", a.node)
@@ -791,6 +835,11 @@ impl Desk {
                 .mt_3(),
             );
         };
+        if !hops.is_empty() {
+            let route = std::iter::once(host.as_str()).chain(hops.iter().map(String::as_str))
+                .collect::<Vec<_>>().join("  ›  ");
+            side = side.child(div().mt_2().text_size(px(11.)).text_color(rgb(ui().info)).child(route));
+        }
         if !a.error.is_empty() {
             side = side.child(div().mt_3().text_color(rgb(ui().warning))
                 .child(a.error.clone()));
@@ -802,7 +851,7 @@ impl Desk {
         for warning in &a.warnings {
             side = side.child(div().mt_2().text_color(rgb(ui().warning)).child(warning.clone()));
         }
-        if host == "local" && a.gpus.is_empty() && a.engines.is_empty() {
+        if host == "local" && hops.is_empty() && a.gpus.is_empty() && a.engines.is_empty() {
             side = side.child(div().id("monitor-ssh").cursor_pointer().mt_2()
                 .text_color(rgb(ui().accent)).child("正在监控本机 · 新建 SSH 监控会话 ↗")
                 .on_click(cx.listener(|s, _, _, cx| s.open_ssh(cx))));
@@ -929,6 +978,9 @@ impl Desk {
                         )
                     }),
             );
+        }
+        if !hops.is_empty() && !a.containers.is_empty() {
+            side = side.child(small("跟随 SSH · 只读监控"));
         }
         for c in &a.containers {
             side = side.child(self.container_row(c, cx))
@@ -1439,6 +1491,11 @@ fn main() {
                                             dirty = true
                                         }
                                     }
+                                    if s.panes[s.active].take_route_change() {
+                                        s.reset_target();
+                                        s.refresh(s.active);
+                                        dirty = true;
+                                    }
                                     if s.panes[s.active].ended {
                                         s.feed = None
                                     }
@@ -1446,6 +1503,13 @@ fn main() {
                                         s.feed.as_mut().and_then(|f| f.rx.try_recv().ok())
                                         && s.stats.as_ref() != Some(&info)
                                     {
+                                        if info.error.is_empty() && s.stats.as_ref().is_some_and(|a| a.hops != info.hops || a.node != info.node) {
+                                            s.revision = s.revision.wrapping_add(1);
+                                            s.message.clear();
+                                            s.pending = None;
+                                            s.manage = None;
+                                            s.expanded_cards.clear();
+                                        }
                                         if !info.error.is_empty() {
                                             s.pending = None;
                                             s.manage = None;
@@ -1500,6 +1564,7 @@ fn main() {
                         manage: None,
                         pending: None,
                         busy: false,
+                        revision: 0,
                         message: String::new(),
                         hosts: None,
                         scan: 0,

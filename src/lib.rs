@@ -2,6 +2,7 @@ mod accelerators;
 pub mod config;
 pub mod ownership;
 pub mod ssh;
+mod tracking;
 #[cfg(windows)]
 mod windows;
 use alacritty_terminal::{
@@ -31,6 +32,15 @@ use std::{
     sync::mpsc::{self, Sender},
     thread,
 };
+
+fn paste_text(s: &str, bracketed: bool) -> String {
+    let s = s.replace('\x1b', "").replace("\r\n", "\n");
+    if bracketed {
+        format!("\x1b[200~{s}\x1b[201~")
+    } else {
+        s.replace('\n', "\r")
+    }
+}
 
 pub fn valid_host(s: &str) -> bool {
     Endpoint::parse(s).is_ok()
@@ -71,6 +81,8 @@ pub struct Session {
     dirty: Arc<AtomicU8>,
     force: bool,
     pub link: Option<Link>,
+    tracking: Option<String>,
+    route_dirty: Arc<std::sync::atomic::AtomicBool>,
     master: Box<dyn MasterPty + Send>,
 
     tx: Sender<Vec<u8>>,
@@ -105,6 +117,7 @@ impl Session {
         if let Some((engine, name)) = &target {
             ensure!(valid_container(engine, name), "Invalid container")
         }
+        let scope = tracking::scope(host, target.is_some())?;
         let mut cmd = if host == "local" && target.is_some() {
             let (engine, name) = target.as_ref().unwrap();
             let program = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
@@ -114,6 +127,11 @@ impl Session {
                 .unwrap_or_else(|| std::path::PathBuf::from(engine));
             let mut c = CommandBuilder::new(program);
             c.args(["exec", "-it", name.as_str(), "sh"]);
+            c
+        } else if host == "local" && scope.is_some() {
+            let mut c = CommandBuilder::new("/bin/sh");
+            let script = tracking::HOOK;
+            c.args(["-c", script, "ft", scope.as_deref().unwrap(), script]);
             c
         } else if host == "local" {
             #[cfg(windows)]
@@ -138,7 +156,14 @@ impl Session {
                 c.args(["-o", "ControlMaster=auto", "-o", "ControlPersist=10s", "-S"]);
                 c.arg(l.socket());
             }
+            if scope.is_some() {
+                c.args(["-o", "RemoteCommand=none"]);
+            }
             c.args(dest.args());
+            if let Some(id) = &scope {
+                let script = tracking::HOOK;
+                c.arg(format!("sh -c '{script}' ft {id} '{script}'"));
+            }
             if let Some((engine, name)) = &target {
                 c.args([engine.as_str(), "exec", "-it", name.as_str(), "sh"]);
             }
@@ -152,7 +177,15 @@ impl Session {
         if let Some(home) = std::env::home_dir() {
             cmd.cwd(home);
         }
-        Self::spawn(host, cmd, wake, target, link)
+        let mut pane = Self::spawn(host, cmd, wake, target, link)?;
+        pane.tracking = scope;
+        Ok(pane)
+    }
+    pub fn tracking(&self) -> Option<&str> {
+        self.tracking.as_deref()
+    }
+    pub fn take_route_change(&self) -> bool {
+        self.route_dirty.swap(false, Ordering::AcqRel) && self.tracking.is_some()
     }
     fn spawn(
         host: &str,
@@ -178,10 +211,13 @@ impl Session {
             Replies(tx.clone()),
         )));
         let dirty = Arc::new(AtomicU8::new(0));
+        let route_dirty = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let notify_route = route_dirty.clone();
         let (terminal, state) = (term.clone(), dirty.clone());
         thread::spawn(move || {
             let mut parser: Processor = Processor::new();
             let mut buf = [0; 8192];
+            let mut marker = tracking::Marker::default();
             loop {
                 let n = match reader.read(&mut buf) {
                     Ok(0) => break,
@@ -189,6 +225,10 @@ impl Session {
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 };
+                if marker.update(&buf[..n]) {
+                    notify_route.store(true, Ordering::Release);
+                    let _ = wake.try_send(());
+                }
                 parser.advance(&mut *terminal.lock(), &buf[..n]);
                 if state.swap(1, Ordering::AcqRel) == 0 {
                     let _ = wake.try_send(());
@@ -214,6 +254,8 @@ impl Session {
             force: true,
             link,
             master: pair.master,
+            tracking: None,
+            route_dirty,
 
             tx,
             dims,
@@ -256,12 +298,8 @@ impl Session {
         let _ = self.tx.send(s.as_bytes().to_vec());
     }
     pub fn paste(&mut self, s: &str) {
-        let s = s.replace('\x1b', "");
-        if self.term.lock().mode().contains(TermMode::BRACKETED_PASTE) {
-            self.send(&format!("\x1b[200~{s}\x1b[201~"))
-        } else {
-            self.send(&s.replace('\n', "\r"))
-        }
+        let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+        self.send(&paste_text(s, bracketed));
     }
     pub fn scroll(&mut self, delta: i32) {
         self.force = true;
@@ -363,6 +401,13 @@ impl Session {
                     cell.fg
                 };
                 let inverse = !selected && cell.flags.contains(Flags::INVERSE);
+                if cell.flags.contains(Flags::HIDDEN) {
+                    row.push((' ', fg, bg, cursor, inverse));
+                    if cell.flags.contains(Flags::WIDE_CHAR) {
+                        row.push((' ', fg, bg, false, inverse));
+                    }
+                    continue;
+                }
                 row.push((cell.c, fg, bg, cursor, inverse));
                 if let Some(extra) = cell.zerowidth() {
                     for ch in extra {
@@ -403,6 +448,11 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clipboard_line_endings() {
+        assert_eq!(paste_text("a\r\nb\n", false), "a\rb\r");
+        assert_eq!(paste_text("中\r\n文", true), "\x1b[200~中\n文\x1b[201~");
+    }
     #[test]
     fn destinations() {
         for h in ["", "-F", "x;id", "a b", "a\nb"] {
@@ -521,6 +571,9 @@ mod performance {
         parser.advance(&mut *pane.term.lock(), b"x");
         let n = pane.changed_rows(false).len();
         assert!((1..=2).contains(&n), "dirty rows: {n}");
+        parser.advance(&mut *pane.term.lock(), "\r\n\x1b[8mconcealed秘密\x1b[0mvisible".as_bytes());
+        let row: String = pane.lines().iter().flatten().map(|c| c.0).collect();
+        assert!(row.contains("visible") && !row.contains("concealed") && !row.contains("秘密"));
         eprintln!(
             "20000 lines + UTF8: {:?}, extra character redraws {n} row(s)",
             start.elapsed()

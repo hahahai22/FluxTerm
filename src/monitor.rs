@@ -16,6 +16,7 @@ pub struct Snapshot {
     pub power: String,
     pub model: String,
     pub node: String,
+    pub hops: Vec<String>,
     pub engines: Vec<String>,
     pub cores: String,
     pub load: String,
@@ -112,10 +113,10 @@ pub async fn control(host: &str, link: Option<&Link>, c: &Container, action: Act
             ensure!(socket.exists(), "SSH 已断开");
             ssh.arg("-S")
                 .arg(socket)
-                .args(["-o", "ProxyCommand=/usr/bin/false"]);
+                .args(["-o", "ControlMaster=no", "-o", "ProxyCommand=/usr/bin/false"]);
         }
         ssh.args([
-            "-T",
+            "-T", "-o", "RemoteCommand=none", "-o", "ClearAllForwardings=yes",
             "-o",
             "BatchMode=yes",
             "-o",
@@ -195,7 +196,11 @@ impl Snapshot {
         for l in log.lines() {
             let parts: Vec<_> = l.split('|').map(str::trim).collect();
             match parts.as_slice() {
-                ["NODE", v] => a.node = v.to_string(),
+                ["NODE", v] => a.node = v.chars().filter(|c| !c.is_control()).take(160).collect(),
+                ["HOP", v] if a.hops.len() < 16 && v.len() <= 255 && !v.is_empty()
+                    && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"_@.:%+-".contains(&b)) => {
+                    a.hops.push(v.to_string());
+                }
                 ["ENGINE", v] => a.engines.push(v.to_string()),
                 ["CPU", x] => cpu = value(number(x), "%", 1),
                 ["CORES", x] => cores = x,
@@ -308,11 +313,20 @@ pub async fn sample(host: &str) -> Result<Snapshot> {
     sample_via(host, None).await
 }
 pub async fn sample_via(host: &str, link: Option<&Link>) -> Result<Snapshot> {
+    sample_tracked(host, link, None).await
+}
+pub async fn sample_tracked(host: &str, link: Option<&Link>, tracking: Option<&str>) -> Result<Snapshot> {
     #[cfg(windows)]
     if host == "local" {
         return crate::windows::probe().await;
     }
     let dest = Endpoint::parse(host)?;
+    if let Some(key) = tracking {
+        ensure!(key.len() == 20 && key.bytes().all(|b| b.is_ascii_alphanumeric()), "无效会话标识");
+    }
+    let start = tracking.map(|key|
+        format!(r#"body=$(cat); exec sh -c "$body" ft {key} "$body" 0"#)
+    );
     let mut cmd = if host == "local" {
         Command::new("/bin/sh")
     } else {
@@ -334,9 +348,16 @@ pub async fn sample_via(host: &str, link: Option<&Link>) -> Result<Snapshot> {
             "ConnectTimeout=6",
         ]);
         c.args(dest.args());
-        c.args(["sh", "-s"]);
+        if let Some(script) = &start {
+            c.arg(format!("sh -c '{script}'"));
+        } else {
+            c.args(["sh", "-s"]);
+        }
         c
     };
+    if host == "local" && let Some(script) = &start {
+        cmd.arg("-c").arg(script);
+    }
     let mut child = cmd
         .kill_on_drop(true)
         .stdin(Stdio::piped())
@@ -346,7 +367,12 @@ pub async fn sample_via(host: &str, link: Option<&Link>) -> Result<Snapshot> {
     let mut input = child.stdin.take().unwrap();
     // Drain stdout/stderr concurrently. An SSH refusal can close stdin
     // before the script is written; retain the original diagnostic.
-    let write = async move { input.write_all(include_bytes!("../probe.sh")).await };
+    let write = async move {
+        if tracking.is_some() {
+            input.write_all(include_bytes!("route.sh")).await?;
+        }
+        input.write_all(include_bytes!("../probe.sh")).await
+    };
     let (sent, result) = tokio::join!(write, child.wait_with_output());
     let output = result?;
     let err = String::from_utf8_lossy(&output.stderr);
@@ -381,6 +407,7 @@ impl Feed {
     pub fn start(
         host: String,
         link: Option<Link>,
+        tracking: Option<String>,
         wake: Wake,
         rt: &tokio::runtime::Handle,
     ) -> Self {
@@ -404,7 +431,7 @@ impl Feed {
                     }
                 }
                 let s =
-                    match time::timeout(Duration::from_secs(20), sample_via(&host, link.as_ref()))
+                    match time::timeout(Duration::from_secs(20), sample_tracked(&host, link.as_ref(), tracking.as_deref()))
                         .await
                     {
                         Ok(Ok(s)) => s,
