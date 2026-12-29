@@ -31,7 +31,7 @@ jobs:
         run: |
           cargo build --locked --bin fluxterm
           cargo test --locked --bin fluxterm
-      - name: Zoom and copy selections
+      - name: Verify zoom and copy over a loopback SSH session
         env:
           FT_RUNNER: ${{ runner.environment }}
         run: |

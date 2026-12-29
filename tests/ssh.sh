@@ -49,7 +49,7 @@ cat > "$d/ssh" <<END
 #!/bin/sh
 if [ "\$1" = -tt ]; then
  shift
- exec /usr/bin/ssh -F "$d/config" -T "\$@" 'script -qec sh /dev/null'
+ exec /usr/bin/ssh -F "$d/config" -T "\$@" 'TERM=xterm-256color script -qec sh /dev/null'
 fi
 exec /usr/bin/ssh -F "$d/config" "\$@"
 END
