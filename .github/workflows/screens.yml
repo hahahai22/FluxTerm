@@ -1,0 +1,50 @@
+name: Check published Linux window
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/screens.yml', '.github/packaging/window.sh', '.github/packaging/demo.sh']
+  workflow_run:
+    workflows: ['FluxTerm desktop release']
+    types: [completed]
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  window:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the published DEB
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          version=$(cat .github/release-version)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          deb="fluxterm_${version}_amd64.deb"
+          gh release download "v$version" -p "$deb" -p SHA256SUMS.txt
+          grep -F "  $deb" SHA256SUMS.txt | sha256sum --check -
+          dpkg-deb -x "$deb" /tmp/check
+      - name: Launch in an isolated desktop and expand card details
+        env:
+          FT_RUNNER: ${{ runner.environment }}
+        run: |
+          bash .github/packaging/linux-libraries.sh
+          export BIN=/tmp/check/usr/bin/fluxterm
+          bash .github/packaging/demo.sh
+          test "$(identify -format %k /tmp/Ownership.png)" -gt 64
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Desktop
+          path: |
+            /tmp/Ownership.png
+            /tmp/TwoCards.png
+            /tmp/Terminal.png
+            /tmp/Hosts.png
+            /tmp/view.png

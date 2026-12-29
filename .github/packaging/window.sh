@@ -19,7 +19,7 @@ for i in {1..5}; do
   import -window root /tmp/view.png
   count=$(identify -format %k /tmp/view.png)
   echo "Rendered colors: $count"
-  if [ "$count" -gt 64 ];then
+  if [ "$count" -gt 800 ];then
     cp /tmp/view.png /tmp/Terminal.png
     if [[ "${FT_DEMO:-}" = 1 ]]; then
       sleep 4
@@ -30,11 +30,11 @@ for i in {1..5}; do
       xdotool mousemove --window "$win" 940 218 click 1
       xdotool mousemove 25 25
       sleep 2
-      import -window "$win" /tmp/Ownership.png
+      import -window root /tmp/Ownership.png
       xdotool mousemove --window "$win" 940 322 click 1
       xdotool mousemove 25 25
       sleep 2
-      import -window "$win" /tmp/TwoCards.png
+      import -window root /tmp/TwoCards.png
     fi
     xdotool key ctrl+shift+t
     sleep 2
