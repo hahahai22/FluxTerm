@@ -8,6 +8,7 @@ const MONO: &str = "DejaVu Sans Mono";
 mod containers;
 mod actions;
 mod hosts;
+mod strip;
 mod sidebar;
 use actions::Overlay;
 mod ime;
@@ -213,7 +214,7 @@ struct Desk {
     wake: Wake,
     paused: bool,
     layout: MonitorLayout,
-    summary: String,
+    summary: strip::Summary,
     visible: bool,
     details: bool,
     expanded_cards: sidebar::CardState,
@@ -379,7 +380,7 @@ impl Desk {
         self.manage = None;
         self.expanded_cards.clear();
         self.details = false;
-        self.summary.clear();
+        self.summary = strip::Summary::default();
     }
     fn refresh(&mut self, i: usize) {
         self.feed = None;
@@ -910,7 +911,7 @@ impl Render for Desk {
         else if compact {
             if self.paused || !self.visible { "监控已暂停".to_string() }
             else if let Some(a) = &self.stats {
-                if a.error.is_empty() { self.summary.clone() } else { format!("监控重试中 · {}", a.error) }
+                if a.error.is_empty() { String::new() } else { format!("监控重试中 · {}", a.error) }
             } else { "正在确认监控目标…".to_string() }
         } else {
             let mut route = active.host.clone();
@@ -938,7 +939,11 @@ impl Render for Desk {
                 if active.ended || !self.error.is_empty() {ui().danger}
                 else {self.state(self.active).1})));
         }
-        footer = footer.child(div().flex_1().min_w_0().truncate().child(status));
+        footer = if compact && status.is_empty() {
+            footer.child(self.summary.render(width))
+        } else {
+            footer.child(div().flex_1().min_w_0().truncate().child(status))
+        };
         if self.entry.is_none() && !compact {
             footer = footer.child(div().id("find").cursor_pointer().flex_none().child("查找")
                 .hover(|d|d.text_color(rgb(ui().accent)))
@@ -1258,12 +1263,7 @@ fn main() {
                                             s.tab_data[s.active].followed = info.hops.last().cloned();
                                             if s.layout.compact() {
                                                 let label = info.hops.last().unwrap_or(&s.panes[s.active].host);
-                                                let name = if info.node.is_empty() || &info.node == label {
-                                                    label.clone()
-                                                } else {
-                                                    format!("{label} · {}", info.node)
-                                                };
-                                                s.summary = format!("{name}    {}", info.summary());
+                                                s.summary = strip::Summary::new(label, &info);
                                             }
                                         }
                                         if info.error.is_empty() && s.stats.as_ref().is_some_and(|a| a.hops != info.hops || a.node != info.node) {
@@ -1322,7 +1322,7 @@ fn main() {
                         wake,
                         paused: false,
                         layout: Default::default(),
-                        summary: String::new(),
+                        summary: strip::Summary::default(),
                         visible: false,
                         details: false,
                         expanded_cards: Default::default(),

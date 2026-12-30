@@ -183,14 +183,20 @@ fn memory(n: Option<f64>, d: Option<f64>) -> String {
     format!("{} / {}", value(n, "", 1), value(d, " GiB", 1))
 }
 impl Snapshot {
-    pub fn summary(&self) -> String {
+    pub fn peak_utilization(&self) -> String {
         let peak = self.gpus.iter().filter_map(|row| number(&row[1])).reduce(f64::max);
+        value(peak, "%", 0)
+    }
+    pub fn running_containers(&self) -> usize {
+        self.containers.iter().filter(|c| c.status == "running").count()
+    }
+    pub fn summary(&self) -> String {
         let mut text = format!("CPU {}    内存 {}", self.cpu, self.ram);
         if !self.gpus.is_empty() {
-            text.push_str(&format!("    {} 卡峰值 {}    显存 {}", self.gpus.len(), value(peak, "%", 0), self.total));
+            text.push_str(&format!("    {} 卡峰值 {}    显存 {}", self.gpus.len(), self.peak_utilization(), self.total));
         }
         if !self.engines.is_empty() {
-            let running = self.containers.iter().filter(|c| c.status == "running").count();
+            let running = self.running_containers();
             text.push_str(&format!("    容器 {running}/{}", self.containers.len()));
         }
         if !self.warnings.is_empty() {
