@@ -81,6 +81,34 @@ pub fn contrast(c: u32) -> u32 {
 fn valid(p: Palette) -> bool {
     ratio(p[0], p[1]) >= 4.5 && ratio(p[0], p[2]) >= 3. && ratio(p[0], p[3]) >= 3.
 }
+// The number straddles the fill edge. Choose one ink that works on both
+// backgrounds when the palette changes, without per-frame contrast checks.
+#[derive(Clone, Copy)]
+pub struct Meter {
+    pub track: u32,
+    pub fill: u32,
+    pub ink: u32,
+}
+impl Meter {
+    fn new(track: u32, tint: u32, fg: u32) -> Self {
+        for amount in [44, 38, 32, 26] {
+            let fill = mix(track, tint, amount);
+            for ink in [fg, contrast(track)] {
+                if ratio(ink, track) >= 4.5 && ratio(ink, fill) >= 4.5
+                    && ratio(track, fill) >= 1.4
+                {
+                    return Self { track, fill, ink };
+                }
+            }
+        }
+        // A custom palette may use nearly identical mid-tones.
+        if contrast(track) == 0 {
+            Self { track: 0xe3e8f0, fill: 0x99b0c8, ink: 0x101b29 }
+        } else {
+            Self { track: 0x252d39, fill: 0x496485, ink: 0xffffff }
+        }
+    }
+}
 #[derive(Clone, Copy)]
 pub struct Ui {
     pub bg: u32,
@@ -99,6 +127,8 @@ pub struct Ui {
     pub danger: u32,
     pub success: u32,
     pub on_accent: u32,
+    pub compute: Meter,
+    pub memory: Meter,
 }
 impl Ui {
     fn from_palette(p: Palette) -> Self {
@@ -129,6 +159,8 @@ impl Ui {
             danger,
             success,
             on_accent: contrast(accent),
+            compute: Meter::new(tint(11), success, fg),
+            memory: Meter::new(tint(11), accent, fg),
         }
     }
 }
@@ -650,6 +682,20 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::{CUSTOM, DEFAULT, PRESETS, Settings, hex, neighbor, valid};
+    #[test]
+    fn meter_labels_stay_legible_across_the_fill_boundary() {
+        let mut custom = PRESETS[DEFAULT];
+        custom[..4].copy_from_slice(&[0x737373, 0xffffff, 0x000000, 0xffffff]);
+        assert!(valid(custom));
+        for p in PRESETS.into_iter().chain([custom]) {
+            let ui = super::Ui::from_palette(p);
+            for m in [ui.compute, ui.memory] {
+                assert!(super::ratio(m.ink, m.track) >= 4.5);
+                assert!(super::ratio(m.ink, m.fill) >= 4.5);
+                assert!(super::ratio(m.fill, m.track) >= 1.4);
+            }
+        }
+    }
     #[test]
     fn legacy_ids_and_theme_navigation() {
         for index in 0..6 {

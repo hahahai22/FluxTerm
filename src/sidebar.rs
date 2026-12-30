@@ -197,13 +197,41 @@ fn grid() -> Div {
 
 // Fixed numeric proportions keep model headers and every card aligned
 // while dragging the inspector boundary. Leave space for scrollbars.
-fn column(width: f32, i: usize) -> Div {
-    let weights = [0.18, 0.215, 0.175, 0.235, 0.195];
-    div().w(px((width - 43.) * weights[i])).flex_none().truncate()
-        .when(i != 0, |d| d.text_right())
+fn column_width(width: f32, i: usize) -> f32 {
+    (width - 43.) * [0.16, 0.22, 0.22, 0.22, 0.18][i]
 }
 
-fn metric(label: &'static str, description: &str, metric: &str) -> Div {
+fn column(width: f32, i: usize) -> Div {
+    div().w(px(column_width(width, i))).flex_none().truncate()
+        .when(matches!(i, 1 | 2), |d| d.flex().items_center().justify_center())
+        .when(i >= 3, |d| d.text_right())
+}
+
+// Only bounded readings have a meaningful full scale. Preserve the source
+// text (including fractional digits) and keep a missing sample distinct from 0%.
+fn fraction(value: &str) -> Option<f32> {
+    let pct = value.strip_suffix('%')?.parse::<f32>().ok()?;
+    (0.0..=100.0).contains(&pct).then_some(pct / 100.)
+}
+
+pub(super) fn meter(value: &str, width: f32, colors: theme::Meter) -> Div {
+    let height = if width < 50. { 17. } else { 20. };
+    let cell = div().relative().w(px(width)).h(px(height)).flex_none()
+        .flex().items_center().justify_center()
+        .text_size(px(if width < 50. { 11. } else { 12. }))
+        .line_height(px(height));
+    let Some(part) = fraction(value) else {
+        return cell.text_color(rgb(ui().muted)).child(value.to_owned());
+    };
+    cell.rounded_sm().bg(rgb(colors.track))
+        .when(part > 0., |d| d.child(div()
+            .absolute().left(px(0.)).top(px(0.)).h(px(height))
+            .w(px((width * part).max(1.))).rounded_sm().bg(rgb(colors.fill))))
+        .child(div().relative().font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(colors.ink)).child(value.to_owned()))
+}
+
+fn metric(label: &'static str, description: &str, value: &str, width: f32, colors: theme::Meter) -> Div {
     div()
         .flex_none()
         .flex()
@@ -211,15 +239,7 @@ fn metric(label: &'static str, description: &str, metric: &str) -> Div {
         .h(px(29.))
         .child(div().w(px(40.)).child(label))
         .child(small(description.to_owned()).flex_1().min_w_0().truncate().text_right())
-        .child(
-            div()
-                .w(px(62.))
-                .text_right()
-                .text_size(px(13.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(ui().success))
-                .child(metric.to_owned()),
-        )
+        .child(meter(value, width, colors).ml_2())
 }
 
 fn rule() -> Div {
@@ -555,10 +575,14 @@ impl Desk {
                     let values = &a.gpus[i];
                     let mut row = grid().h(px(33.));
                     for (j, text) in values.iter().enumerate() {
+                        if matches!(j, 1 | 2) {
+                            let colors = if j == 1 { ui().compute } else { ui().memory };
+                            row = row.child(column(width, j)
+                                .child(meter(text, column_width(width, j) - 6., colors)));
+                            continue;
+                        }
                         let color = match j {
                             0 => if open { ui().accent } else { ui().muted },
-                            1 if reading(text).is_some_and(|n| n >= 80.) => ui().success,
-                            2 => ui().accent,
                             4 if reading(text).is_some_and(|n| n >= 80.) => ui().warning,
                             _ => ui().fg,
                         };
@@ -607,10 +631,11 @@ impl Desk {
         let total = state.map.rows.len();
         let caption = if state.map.scope == Scope::Machine { node.clone() }
             else { format!("{} · {total}/{}",node, a.containers.len()) };
+        let host_meter = (width * 0.28).round();
         side = side.child(rule())
             .child(title("▣", "主机", None, a.cores.clone()))
-            .child(metric("CPU", &a.load, &a.cpu))
-            .child(metric("内存", &a.capacity, &a.ram))
+            .child(metric("CPU", &a.load, &a.cpu, host_meter, ui().compute))
+            .child(metric("内存", &a.capacity, &a.ram, host_meter, ui().memory))
             .child(rule())
             .child(title("⬡", "容器", Some(total), caption));
         if !a.containers.is_empty() && (!a.devices.is_empty() || state.map.scope != Scope::Machine) {
@@ -649,7 +674,7 @@ impl Desk {
         }
         for pos in container_range(state.page, total) {
             let i = state.map.rows[pos];
-            side = side.child(self.container_row(i, &a.containers[i], cx))
+            side = side.child(self.container_row(i, &a.containers[i], width, cx))
         }
         if !a.containers.is_empty() && total == 0 {
             side = side.child(small(if state.map.scope == Scope::Unlinked {
@@ -693,6 +718,24 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::{CardState, Snapshot, PAGE_SIZE, container_range};
+    #[test]
+    fn meter_preserves_zero_and_rejects_non_percent_and_overflow() {
+        assert_eq!(super::fraction("0%"), Some(0.));
+        assert_eq!(super::fraction("100.0%"), Some(1.));
+        assert_eq!(super::fraction("12.5%"), Some(0.125));
+        for invalid in ["—", "", "42", "60 W", "75°C", "-1%", "NaN%", "inf%", "213.9%"] {
+            assert_eq!(super::fraction(invalid), None);
+        }
+    }
+    #[test]
+    fn utilization_and_memory_share_a_scale_at_every_inspector_width() {
+        for width in [320., 350., 500.] {
+            let w = |i| super::column_width(width, i);
+            assert_eq!(w(1), w(2));
+            assert!(w(1) - 6. >= 50.);
+            assert!(((0..5).map(w).sum::<f32>() - (width - 43.)).abs() < 0.01);
+        }
+    }
     #[test]
     fn container_pages_bound_repaint_and_cover_the_sample_once() {
         for count in [0, 1, 2, PAGE_SIZE, PAGE_SIZE + 1, 2 * PAGE_SIZE, 1003] {

@@ -1,4 +1,4 @@
-use super::theme::ui;
+use super::{sidebar::meter, theme::ui};
 use super::{Desk, small};
 use fluxterm::monitor::{Action, Container, Snapshot, control};
 use gpui::{prelude::*, *};
@@ -10,7 +10,7 @@ fn still_running(a: &Snapshot, id: &str, target: &(String, String)) -> bool {
 }
 
 impl Desk {
-    pub(super) fn container_row(&self, index: usize, c: &Container, cx: &mut Context<Self>) -> Div {
+    pub(super) fn container_row(&self, index: usize, c: &Container, width: f32, cx: &mut Context<Self>) -> Div {
         let revision = self.revision;
         let running = c.status == "running";
         let key = if c.id.is_empty() {
@@ -90,15 +90,21 @@ impl Desk {
                     }),
             );
         if running || usage.is_some() {
-            let mut info = div().flex().items_center().justify_between().mt_1().gap_1()
-                .child(small(c.usage.clone()).truncate())
+            // Container CPU is reported per logical core and can exceed 100%.
+            // Use the bounded memory-limit reading for the adjacent bar.
+            let mut memory = div().flex().items_center().min_w_0().gap_1()
                 .child(small(c.mem.clone()).truncate());
-            info = if let Some(value) = usage {
+            if usage.is_none() || (width >= 344. && c.percent.ends_with('%')) {
+                let bar_width = if usage.is_none() { 62. } else { 42. };
+                memory = memory.child(meter(&c.percent, bar_width, ui().memory));
+            }
+            let mut info = div().flex().items_center().justify_between().mt_1().gap_1()
+                .child(small(c.usage.clone()).flex_none())
+                .child(memory);
+            if let Some(value) = usage {
                 let label = small(format!("总显存 {value}")).text_color(rgb(ui().accent));
-                info.child(self.owner_link(label, "vram", c, None, cx))
-            } else {
-                info.child(small(c.percent.clone()))
-            };
+                info = info.child(self.owner_link(label.flex_none(), "vram", c, None, cx));
+            }
             row = row.child(info);
             let map = &self.expanded_cards.map;
             let footprint = &map.entries[index];

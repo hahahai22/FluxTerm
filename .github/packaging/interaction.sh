@@ -137,4 +137,32 @@ cat /tmp/word /tmp/line /tmp/block
 grep -Fxq reduce_sum /tmp/word
 grep -Eq '^1 +matmul +18[.]42' /tmp/line
 test "$(sed 's/[[:space:]]*$//' /tmp/block)" = "$(printf '12.36\n18.42')"
+
+# Exercise the light "晨雾" palette at the minimum inspector width. Keep this
+# last so the changed theme and divider cannot affect the other interactions.
+xdotool windowsize "$win" 1240 950
+xdotool windowmove "$win" 100 14
+sleep 1
+type_line 'clear; python3 devices.py'
+sleep 1
+xdotool key ctrl+shift+y
+sleep .6
+xdotool key Left
+sleep .4
+xdotool key Return
+sleep .6
+grep -Fxq 'v1 5' "$HOME/.fluxterm/theme"
+# The divider starts at 1240 - 350. Drag past 1240 - 320 to hit the clamp.
+xdotool mousemove --window "$win" 890 420 mousedown 1
+sleep .2
+for x in 900 910 920 935; do
+  xdotool mousemove --window "$win" "$x" 420
+  sleep .15
+done
+xdotool mouseup 1
+xdotool mousemove 25 25
+sleep 1
+import -window "$win" /tmp/MetersLight.png
+# The area just left of the new divider must be light terminal background.
+convert /tmp/MetersLight.png -format '%[hex:p{915,420}]' info: | grep -i '^F2F6FC'
 exit 0
