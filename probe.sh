@@ -47,20 +47,33 @@ fi
 }
 # Only inspect PIDs reported by the drivers. Never transmit command lines or
 # raw cgroup paths. All PROC records use MiB and a vendor-scoped device key.
-devices(){
-if command -v nvidia-smi >/dev/null; then
- nv=$(limited nvidia-smi --query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,power.draw,power.limit,temperature.gpu --format=csv,noheader,nounits)
- if printf '%s\n' "$nv" | awk -F ', *' 'NF==9 && $1~/^[0-9]+$/{ok=1;print "GPU|"$1"|"$2"|"$3"|"$4"|"$5"|"$6"|"$7"|"$8"|"$9} END{exit !ok}'; then :
- else
+nvidia(){
+ fields=index,uuid,name,utilization.gpu,memory.used,memory.total
+ for count in 9 6; do
+  query=$fields
+  [ "$count" = 6 ] || query=$fields,power.draw,power.limit,temperature.gpu
+  code=0
+  nv=$(limited nvidia-smi --query-gpu="$query" --format=csv,noheader,nounits) || code=$?
+  # Keep any complete rows already printed. A stalled driver must not
+  # spend the remaining budget on a retry and process enumeration.
+  found=1
+  printf '%s\n' "$nv" | awk -F ', *' -v count="$count" '
+   NF==count && $1~/^[0-9]+$/{ok=1;print "GPU|"$1"|"$2"|"$3"|"$4"|"$5"|"$6"|"$7"|"$8"|"$9}
+   END{exit !ok}' || found=0
+  case "$code" in 124|137) echo 'ERR|nvidia-smi timeout'; return 0;; esac
+  [ "$found" = 0 ] || break
   # Older drivers can reject the entire query for a single unsupported field.
-  limited nvidia-smi --query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits |
-  awk -F ', *' 'NF==6 && $1~/^[0-9]+$/{ok=1;print "GPU|"$1"|"$2"|"$3"|"$4"|"$5"|"$6"|||"} END{if(!ok)print "ERR|nvidia-smi"}'
- fi
+  if [ "$count" = 6 ]; then echo 'ERR|nvidia-smi'; return 0; fi
+ done
  if [ "$brief" != 1 ]; then
-  limited nvidia-smi --query-compute-apps=gpu_uuid,pid,used_gpu_memory --format=csv,noheader,nounits 2>/dev/null |
-  awk -F ', *' '$2~/^[0-9]+$/ && NF==3{print "APP|"$1"|"$2"|"$3"|0"}'
+  { limited nvidia-smi --query-compute-apps=gpu_uuid,pid,used_gpu_memory --format=csv,noheader,nounits 2>/dev/null ||
+    printf '\nERR|nvidia-smi processes\n'; } |
+  awk -F ', *' '$0=="ERR|nvidia-smi processes"{print;next}
+    $2~/^[0-9]+$/ && NF==3{print "APP|"$1"|"$2"|"$3"|0"}'
  fi
-fi
+}
+devices(){
+if command -v nvidia-smi >/dev/null; then nvidia; fi
 amd=0
 dcu=0
 for d in /sys/class/drm/card[0-9]*/device; do
@@ -232,9 +245,10 @@ containers(){
  if list=$(limited "$engine" ps -a --no-trunc --format '{{.ID}}|{{.Names}}|{{.State}}'); then
   echo "ENGINE|$engine"
   [ -n "$list" ] || return 0
-  printf '%s\n' "$list" | awk -v e="$engine" -F '|' 'NF==3{print "BOX|"e"|"$1"|"$2"|"tolower($3)}'
+  printf '%s\n' "$list" | awk -v e="$engine" -F '|' '
+   NF==3{state=tolower($3); if(state=="running")running=1; print "BOX|"e"|"$1"|"$2"|"state}
+   END{exit !running}' || return 0
   [ "$brief" != 1 ] || return 0
-  printf '%s\n' "$list" | grep -qi '|running$' || return 0
   if [ "$engine" = docker ];then fmt='{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}|{{.MemPerc}}'
   else fmt='{{.Name}}|{{.CPU}}|{{.MemUsage}}|{{.MemPerc}}';fi
   if stats=$(limited "$engine" stats --no-stream --format "$fmt"); then

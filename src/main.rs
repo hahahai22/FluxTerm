@@ -7,6 +7,7 @@ const MONO: &str = "Consolas";
 const MONO: &str = "DejaVu Sans Mono";
 mod containers;
 mod actions;
+mod hosts;
 mod sidebar;
 use actions::Overlay;
 mod ime;
@@ -117,6 +118,25 @@ fn ctrl_char(key: &str) -> Option<char> {
 mod tab_tests {
     use super::{after_close, ctrl_char};
     #[test]
+    fn narrow_view_only_switches_on_boundary_and_keeps_preferences() {
+        let mut layout = super::MonitorLayout::default();
+        assert!(!layout.resize(900.));
+        assert!(layout.resize(640.));
+        assert!(layout.compact());
+        assert!(!layout.resize(480.));
+        layout.hidden = true;
+        assert_eq!(layout.toggle_label(), "显示监控");
+        assert!(layout.resize(912.));
+        assert!(!layout.compact());
+        assert!(layout.hidden);
+        layout.hidden = false;
+        layout.brief = true;
+        assert!(!layout.resize(600.));
+        assert!(!layout.resize(1024.));
+        assert!(layout.compact());
+        assert_eq!(layout.toggle_label(), "隐藏监控");
+    }
+    #[test]
     fn control_keys() {
         assert_eq!(ctrl_char("3"), Some('\x1b'));
         assert_eq!(ctrl_char("c"), Some('\x03'));
@@ -147,6 +167,29 @@ mod tab_tests {
         assert_eq!(after_close(1, None, 1, 2), (0, None));
     }
 }
+// A narrow window temporarily uses the compact probe. Never overwrite the
+// user's wide-window preference when resizing or hide/showing the inspector.
+#[derive(Default, Clone, Copy)]
+struct MonitorLayout {
+    hidden: bool,
+    brief: bool,
+    narrow: bool,
+}
+
+impl MonitorLayout {
+    fn compact(self) -> bool {
+        self.brief || self.narrow
+    }
+    fn resize(&mut self, width: f32) -> bool {
+        let before = self.compact();
+        self.narrow = width <= 640.;
+        before != self.compact()
+    }
+    fn toggle_label(self) -> &'static str {
+        if self.hidden { "显示监控" } else { "隐藏监控" }
+    }
+}
+
 struct Desk {
     theme: theme::Settings,
     editor: Option<theme::Editor>,
@@ -169,8 +212,7 @@ struct Desk {
     rt: tokio::runtime::Handle,
     wake: Wake,
     paused: bool,
-    hidden: bool,
-    brief: bool,
+    layout: MonitorLayout,
     summary: String,
     visible: bool,
     details: bool,
@@ -187,6 +229,7 @@ struct Desk {
     revision: u64,
     message: String,
     hosts: Option<fluxterm::config::Hosts>,
+    host_matches: hosts::HostMatches,
     scan: u64,
     tabs: ScrollHandle,
     entry: Option<String>,
@@ -208,6 +251,7 @@ impl Desk {
         self.choice = 0;
         self.entry = Some(String::new());
         self.hosts = None;
+        self.host_matches = Default::default();
         self.scan += 1;
         let scan = self.scan;
         let task = cx.background_executor().spawn(async {
@@ -219,8 +263,11 @@ impl Desk {
         cx.spawn(async move |weak, cx| {
             let hosts = task.await;
             let _ = weak.update(cx, |s, cx| {
-                if s.scan == scan && s.entry.is_some() && s.rename.is_none() {
+                if s.scan == scan && s.entry.is_some() && s.rename.is_none()
+                    && matches!(s.overlay, Overlay::Plain | Overlay::Quick)
+                {
                     s.hosts = Some(hosts);
+                    if s.overlay == Overlay::Plain { s.filter_hosts(); }
                     cx.notify()
                 }
             });
@@ -314,16 +361,17 @@ impl Desk {
     fn reset_target(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.feed = None;
-        self.stats = None;
-        self.pending = None;
-        self.manage = None;
         self.message.clear();
-        self.expanded_cards.clear();
-        self.details = false;
+        self.clear_sample();
     }
     fn set_brief(&mut self, brief: bool, cx: &mut Context<Self>) {
-        self.brief = brief;
-        self.hidden = false;
+        self.layout.brief = brief;
+        self.layout.hidden = false;
+        self.clear_sample();
+        self.refresh(self.active);
+        cx.notify()
+    }
+    fn clear_sample(&mut self) {
         // Only the sample shape changes. Keep the target revision and
         // results of container commands that are still running.
         self.stats = None;
@@ -331,17 +379,16 @@ impl Desk {
         self.manage = None;
         self.expanded_cards.clear();
         self.details = false;
-        self.refresh(self.active);
-        cx.notify()
+        self.summary.clear();
     }
     fn refresh(&mut self, i: usize) {
         self.feed = None;
-        if self.visible && !self.paused && !self.hidden && !self.panes[i].ended {
+        if self.visible && !self.paused && !self.layout.hidden && !self.panes[i].ended {
             self.feed = Some(Feed::start(
                 self.panes[i].host.clone(),
                 self.panes[i].link.clone(),
                 self.panes[i].tracking().map(str::to_owned),
-                self.brief,
+                self.layout.compact(),
                 self.wake.clone(),
                 &self.rt,
             ));
@@ -377,6 +424,7 @@ impl Desk {
                 self.save_name(&s);
                 return;
             }
+            let s = self.selected_host().map(str::to_owned).unwrap_or(s);
             match fluxterm::ssh::Endpoint::parse(&s) {
                 Err(e) => self.error = e.to_string(),
                 Ok(_) => self.add(
@@ -457,6 +505,12 @@ impl Desk {
         }
         if self.entry.is_some() && shortcut && key == "w" {
             self.close_dialog(cx);
+            return;
+        }
+        if self.entry.is_some() && self.overlay == Overlay::Plain && self.rename.is_none()
+            && matches!(key, "up" | "down" | "tab")
+        {
+            self.host_key(key);
             return;
         }
         if self.entry.is_some() && self.overlay == Overlay::Quick && matches!(key, "up"|"down"|"enter") {
@@ -545,10 +599,7 @@ impl Desk {
         if shortcut {
             match key {
                 "n" => self.add("local", false),
-                "b" => {
-                    self.hidden = !self.hidden;
-                    self.refresh(i)
-                }
+                "b" => self.toggle_side(cx),
                 "p" => {
                     self.paused = !self.paused;
                     self.refresh(i)
@@ -658,12 +709,17 @@ impl Render for Desk {
         let vs = w.viewport_size();
         let width = f32::from(vs.width);
         let height = f32::from(vs.height);
-        let visible = width > 640. && w.is_window_active();
-        if visible != self.visible {
+        let visible = w.is_window_active();
+        let shape_changed = self.layout.resize(width);
+        if shape_changed {
+            self.clear_sample();
+            self.resizing = false;
+        }
+        if visible != self.visible || shape_changed {
             self.visible = visible;
             self.refresh(self.active)
         }
-        let side = if width > 640. && !self.hidden && !self.brief {
+        let side = if !self.layout.hidden && !self.layout.compact() {
             self.sidebar_width.min((width*0.51).clamp(320.,500.))
         } else {
             0.
@@ -709,7 +765,7 @@ impl Render for Desk {
                     if s.peer.is_some(){ s.peer = None; } else { s.split_active() }
                     cx.notify()
                 })))
-            .child(button("side").child(if self.hidden || self.brief { "显示监控" } else { "隐藏监控" })
+            .child(button("side").child(self.layout.toggle_label())
                 .on_click(cx.listener(|s,_,_,cx| s.toggle_side(cx))))
             .child(button("theme").child(div().size(px(9.)).rounded_full().bg(rgb(ui().accent)))
                 .child("外观").on_click(cx.listener(|s,_,_,cx| s.open_theme(cx))));
@@ -837,7 +893,7 @@ impl Render for Desk {
         if find {
             self.anchor = (60. + addr.as_ref().map_or(0., |s| s.chars().count() as f32 * 7.84).min(find_width-190.), height-67.);
         }
-        let compact = self.brief && !self.hidden && self.entry.is_none()
+        let compact = self.layout.compact() && !self.layout.hidden && self.entry.is_none()
             && self.error.is_empty() && !self.panes[self.active].ended;
         let active = &self.panes[self.active];
         let status = if renaming.is_some() {
@@ -847,7 +903,7 @@ impl Render for Desk {
                 Overlay::Quick => "快速操作    ↑ ↓ 选择    Enter 确认    Esc 取消",
                 Overlay::Find => "查找    Enter 下一处    Shift Enter 上一处    Esc 退出",
                 Overlay::Insert => "填入前请检查内容，按 Esc 取消",
-                _ => "Enter 连接    Esc 取消    请在终端提示后输入密码",
+                _ => "↑ ↓ 选择    Tab 补全    Enter 连接    Esc 取消",
             }.to_string()
         } else if !self.error.is_empty() { self.error.clone() }
         else if active.ended { "会话已结束    Enter 重新连接".into() }
@@ -864,14 +920,16 @@ impl Render for Desk {
                 route.push_str("  ›  "); route.push_str(last);
             }
             if let Some((_, name)) = &active.target { route.push_str("  /  "); route.push_str(name); }
-            if self.hidden { route.push_str("    ·    监控已隐藏"); }
+            if self.layout.hidden { route.push_str("    ·    监控已隐藏"); }
             else if self.paused || !self.visible { route.push_str("    ·    采集暂停"); }
             route
         };
         let mut footer = div().flex_none().h(px(32.)).border_t_1().border_color(rgb(ui().border))
             .bg(rgb(ui().bar)).px_3().flex().gap_3().items_center()
             .text_color(rgb(ui().muted)).text_size(px(12.));
-        if compact {
+        if compact && self.layout.narrow {
+            footer = footer.child(small("监控").flex_none().text_color(rgb(ui().accent)));
+        } else if compact {
             footer = footer.child(div().id("expand-brief").cursor_pointer().flex_none()
                 .text_color(rgb(ui().accent)).child("监控 ↗")
                 .on_click(cx.listener(|s,_,_,cx| s.set_brief(false, cx))));
@@ -887,10 +945,10 @@ impl Render for Desk {
                 .on_click(cx.listener(|s,_,_,cx|s.open_find(cx))))
                 .when(width > 740., |d|d.child(small("UTF-8")))
                 .child(small(format!("{} px",self.font_size)));
-            if width > 640. {
+            if !self.layout.narrow {
                 footer = footer.child(div().id("brief").cursor_pointer().flex_none().text_color(rgb(ui().accent))
-                    .child(if self.hidden { "显示监控" } else { "精简模式" })
-                    .on_click(cx.listener(|s,_,_,cx| if s.hidden { s.toggle_side(cx) } else { s.set_brief(true,cx) })));
+                    .child(if self.layout.hidden { "显示监控" } else { "精简模式" })
+                    .on_click(cx.listener(|s,_,_,cx| if s.layout.hidden { s.toggle_side(cx) } else { s.set_brief(true,cx) })));
             }
         }
         let mut root = div().size_full().flex().flex_col().font_family(MONO)
@@ -1198,7 +1256,7 @@ fn main() {
                                     {
                                         if info.error.is_empty() {
                                             s.tab_data[s.active].followed = info.hops.last().cloned();
-                                            if s.brief {
+                                            if s.layout.compact() {
                                                 let label = info.hops.last().unwrap_or(&s.panes[s.active].host);
                                                 let name = if info.node.is_empty() || &info.node == label {
                                                     label.clone()
@@ -1263,8 +1321,7 @@ fn main() {
                         rt,
                         wake,
                         paused: false,
-                        hidden: false,
-                        brief: false,
+                        layout: Default::default(),
                         summary: String::new(),
                         visible: false,
                         details: false,
@@ -1281,6 +1338,7 @@ fn main() {
                         revision: 0,
                         message: String::new(),
                         hosts: None,
+                        host_matches: Default::default(),
                         scan: 0,
                         tabs: ScrollHandle::new(),
                         entry: None,
@@ -1292,70 +1350,4 @@ fn main() {
         .unwrap();
         cx.activate(true);
     });
-}
-
-impl Desk {
-    fn host_list(&self, height: f32, cx: &mut Context<Self>) -> Div {
-        let mut section = div().mt_3();
-        let Some(h) = self.hosts.as_ref() else {
-            return section.child(small("正在读取 ~/.ssh/config…"));
-        };
-        let query = self
-            .entry
-            .as_deref()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let mut list = div()
-            .id("config-hosts")
-            .max_h(px((height - 340.).clamp(42., 240.)))
-            .overflow_y_scroll();
-        let mut count = 0;
-        for (i, alias) in h
-            .names
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| n.to_ascii_lowercase().contains(&query))
-            .take(101)
-        {
-            if count == 100 {
-                list = list.child(small("输入更多字符缩小范围"));
-                break;
-            }
-            count += 1;
-            let name = alias.clone();
-            list = list.child(
-                div()
-                    .id(("alias", i))
-                    .cursor_pointer()
-                    .rounded_md()
-                    .px_2()
-                    .py_1()
-                    .flex()
-                    .justify_between()
-                    .hover(|d| d.bg(rgb(ui().hover)))
-                    .child(div().truncate().child(name.clone()))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(rgb(ui().accent))
-                            .child("连接 ↗"),
-                    )
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.ime.clear();
-                        s.entry = Some(name.clone());
-                        s.submit_entry();
-                        cx.notify()
-                    })),
-            );
-        }
-        section = section.child(small(format!("~/.ssh/config  ·  {} 台主机", h.names.len())));
-        if !h.warning.is_empty() {
-            section = section.child(small(h.warning.clone()))
-        }
-        if count == 0 && h.warning.is_empty() {
-            section = section.child(small("没有匹配的 Host，可直接输入地址连接"))
-        }
-        section.child(list)
-    }
 }

@@ -1,15 +1,23 @@
 use super::theme::ui;
 use super::{Desk, small};
-use fluxterm::monitor::{Action, Container, control};
+use fluxterm::monitor::{Action, Container, Snapshot, control};
 use gpui::{prelude::*, *};
+
+fn still_running(a: &Snapshot, id: &str, target: &(String, String)) -> bool {
+    a.error.is_empty() && a.hops.is_empty() && a.containers.iter().any(|item| {
+        item.engine == target.0 && item.name == target.1 && item.id == id && item.status == "running"
+    })
+}
 
 impl Desk {
     pub(super) fn container_row(&self, index: usize, c: &Container, cx: &mut Context<Self>) -> Div {
-        let host = self.panes[self.active].host.clone();
         let running = c.status == "running";
-        let key = format!("{}-{}", c.engine, c.id);
+        let key = if c.id.is_empty() {
+            format!("{}-name-{}", c.engine, c.name)
+        } else {
+            format!("{}-{}", c.engine, c.id)
+        };
         let expanded = self.manage.as_ref() == Some(&key);
-        let target = (c.engine.clone(), c.name.clone());
         let available =
             !self.panes[self.active].ended && !self.paused && self.visible && !self.busy
                 && self.stats.as_ref().is_some_and(|a| a.error.is_empty() && a.hops.is_empty());
@@ -22,9 +30,7 @@ impl Desk {
             .child(div().size(px(6.)).flex_none().rounded_full()
                 .bg(rgb(if running { ui().success } else { ui().muted })));
         line = if usage.is_some() {
-            line.child(name.id(("inspect", index)).cursor_pointer()
-                .hover(|d| d.text_color(rgb(ui().accent)))
-                .on_click(cx.listener(move |s, _, _, cx| s.inspect_container(index, cx))))
+            line.child(self.owner_link(name, "inspect", c, cx))
         } else {
             line.child(name)
         };
@@ -40,6 +46,9 @@ impl Desk {
                         format!("{} · {}", c.engine, c.state())
                     }))
                     .when(running && available, |d| {
+                        let revision = self.revision;
+                        let id = c.id.clone();
+                        let target = (c.engine.clone(), c.name.clone());
                         d.child(
                             div()
                                 .id(SharedString::from(format!("enter-{key}")))
@@ -47,6 +56,13 @@ impl Desk {
                                 .text_color(rgb(ui().accent))
                                 .child("进入 ↗")
                                 .on_click(cx.listener(move |s, _, _, cx| {
+                                    if s.revision != revision || s.paused || s.busy || !s.visible
+                                        || s.panes[s.active].ended
+                                        || !s.stats.as_ref().is_some_and(|a| still_running(a, &id, &target))
+                                    {
+                                        return;
+                                    }
+                                    let host = s.panes[s.active].host.clone();
                                     s.launch(&host, Some(target.clone()), false);
                                     cx.notify()
                                 })),
@@ -74,9 +90,8 @@ impl Desk {
                 .child(small(c.usage.clone()).truncate())
                 .child(small(c.mem.clone()).truncate());
             info = if let Some(value) = usage {
-                info.child(small(format!("显存 {value}"))
-                    .id(("vram", index)).cursor_pointer().text_color(rgb(ui().accent))
-                    .on_click(cx.listener(move |s, _, _, cx| s.inspect_container(index, cx))))
+                let label = small(format!("显存 {value}")).text_color(rgb(ui().accent));
+                info.child(self.owner_link(label, "vram", c, cx))
             } else {
                 info.child(small(c.percent.clone()))
             };
@@ -259,5 +274,23 @@ impl Desk {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn enter_rechecks_identity_after_refresh() {
+        let id = "a".repeat(64);
+        let target = ("docker".to_owned(), "serve".to_owned());
+        let mut sample = Snapshot::parse(&format!("BOX|docker|{id}|serve|running"));
+        assert!(still_running(&sample, &id, &target));
+        assert!(!still_running(&sample, &"b".repeat(64), &target));
+        sample.hops.push("other".to_owned());
+        assert!(!still_running(&sample, &id, &target));
+        sample.hops.clear();
+        sample.containers[0].status = "exited".to_owned();
+        assert!(!still_running(&sample, &id, &target));
     }
 }

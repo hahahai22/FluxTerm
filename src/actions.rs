@@ -47,6 +47,7 @@ impl Desk {
     pub(super) fn edit_changed(&mut self, cx: &mut Context<Self>) {
         self.choice = 0;
         if self.overlay == Overlay::Find { self.find_step(0, cx); }
+        if self.overlay == Overlay::Plain && self.rename.is_none() { self.filter_hosts(); }
     }
     pub(super) fn line_action(&mut self, row: usize, insert: bool, cx: &mut Context<Self>) {
         let Some(line) = self.panes[self.active].visible_line(row) else { return };
@@ -93,8 +94,10 @@ impl Desk {
         self.launch(&host, target, true);
     }
     pub(super) fn toggle_side(&mut self, cx: &mut Context<Self>) {
-        if self.brief && !self.hidden { self.set_brief(false, cx); }
-        else { self.hidden = !self.hidden; self.refresh(self.active); cx.notify(); }
+        self.layout.hidden = !self.layout.hidden;
+        self.clear_sample();
+        self.refresh(self.active);
+        cx.notify();
     }
     fn choices(&self) -> Vec<Choice> {
         use self::Action::*;
@@ -116,9 +119,11 @@ impl Desk {
             push("切换分屏焦点", "分屏", Peer);
             push("合并分屏", &key("S"), Join);
         }
-        push(if self.brief {"展开监控"} else {"精简监控"}, "布局", Brief);
+        if !self.layout.narrow {
+            push(if self.layout.brief {"展开监控"} else {"精简监控"}, "布局", Brief);
+        }
         push("主题与字号", &key("Y"), Theme);
-        push(if self.hidden {"显示监控"} else {"隐藏监控"}, &key("B"), Hide);
+        push(self.layout.toggle_label(), &key("B"), Hide);
         push(if self.paused {"继续采集"} else {"暂停采集"}, &key("P"), Pause);
         push("重连或刷新监控", &key("R"), Retry);
         if self.panes[self.active].has_selection() {
@@ -148,8 +153,8 @@ impl Desk {
             Join => self.peer = None,
             Peer => if let Some(i) = self.peer { self.select(i) },
             Theme => self.open_theme(cx),
-            Brief => self.set_brief(!self.brief, cx),
-            Hide => { self.hidden = !self.hidden; self.refresh(self.active) }
+            Brief => self.set_brief(!self.layout.brief, cx),
+            Hide => self.toggle_side(cx),
             Pause => { self.paused = !self.paused; self.refresh(self.active) }
             Retry => self.retry(),
             Copy => if let Some(text) = self.panes[self.active].selected() {

@@ -13,7 +13,7 @@ use alacritty_terminal::{
 use ssh::{Endpoint, Link};
 use std::sync::{
     Arc,
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
 pub type Glyph = (char, Color, Color, bool, bool);
 pub mod monitor;
@@ -83,6 +83,9 @@ pub struct Session {
     repaint_pending: bool,
     // One-based index of the search-owned selection. Zero means no match.
     find_index: usize,
+    search: SearchPage,
+    // Unlike the paint flag this bit survives poll() and changed_rows().
+    search_dirty: Arc<AtomicBool>,
     pub link: Option<Link>,
     tracking: Option<String>,
     route_dirty: Arc<std::sync::atomic::AtomicBool>,
@@ -217,6 +220,8 @@ impl Session {
         let dirty = Arc::new(AtomicU8::new(0));
         let route_dirty = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let notify_route = route_dirty.clone();
+        let search_dirty = Arc::new(AtomicBool::new(false));
+        let invalidate = search_dirty.clone();
         let (terminal, state) = (term.clone(), dirty.clone());
         thread::spawn(move || {
             let mut parser: Processor = Processor::new();
@@ -233,7 +238,12 @@ impl Session {
                     notify_route.store(true, Ordering::Release);
                     let _ = wake.try_send(());
                 }
-                parser.advance(&mut *terminal.lock(), &buf[..n]);
+                {
+                    // A reader must never see a new grid with stale hit coordinates.
+                    let mut grid = terminal.lock();
+                    parser.advance(&mut *grid, &buf[..n]);
+                    invalidate.store(true, Ordering::Relaxed);
+                }
                 if state.swap(1, Ordering::AcqRel) == 0 {
                     let _ = wake.try_send(());
                 }
@@ -258,6 +268,8 @@ impl Session {
             force: true,
             repaint_pending: false,
             find_index: 0,
+            search: SearchPage::default(),
+            search_dirty,
             link,
             master: pair.master,
             tracking: None,
@@ -275,6 +287,7 @@ impl Session {
         let next = Size(w.clamp(4, 500), h.clamp(2, 200));
         if self.dims != next && self.master.resize(next.pty()).is_ok() {
             self.term.lock().resize(next);
+            self.search = SearchPage::default();
             self.force = true;
             self.dims = next;
         }
@@ -296,6 +309,9 @@ impl Session {
         changed != 0
     }
     pub fn send(&mut self, s: &str) {
+        if !self.search.query.is_empty() {
+            self.search = SearchPage::default();
+        }
         self.find_index = 0;
         {
             let mut term = self.term.lock();
@@ -372,12 +388,19 @@ impl Session {
             return (0, 0);
         }
         let mut term = self.term.lock();
-        let (index, total) = locate_text(&mut term, query, self.find_index, step);
+        // Both the writer and this consumer hold the same grid lock. Painting
+        // or scrolling alone leaves the absolute coordinates unchanged.
+        if self.search_dirty.load(Ordering::Relaxed) {
+            self.search.query.clear();
+            self.search_dirty.store(false, Ordering::Relaxed);
+        }
+        let (index, total) = self.search.locate(&mut term, query, self.find_index, step);
         self.find_index = index;
         self.force = true;
         (index, total)
     }
     pub fn clear_find(&mut self) {
+        self.search = SearchPage::default();
         if self.find_index != 0 {
             self.term.lock().selection = None;
             self.find_index = 0;
@@ -611,83 +634,151 @@ fn visible_selection_text(term: &Term<Replies>) -> Option<String> {
     Some(text)
 }
 
+// Keep one bounded page of hits and the two wraparound endpoints. This
+// covers a match on every row of the default scrollback without retaining
+// terminal text or allocating one range for every hit in a dense log.
+const SEARCH_PAGE: usize = 16_384;
+type Hit = (Point, Point);
+
+#[derive(Default)]
+struct SearchPage {
+    query: String,
+    total: usize,
+    first: Option<Hit>,
+    last: Option<Hit>,
+    offset: usize,
+    hits: Vec<Hit>,
+}
+
+impl SearchPage {
+    fn hit(&self, index: usize) -> Option<Hit> {
+        if index == 1 {
+            self.first
+        } else if index == self.total {
+            self.last
+        } else {
+            self.hits.get(index.checked_sub(self.offset + 1)?).copied()
+        }
+    }
+
+    fn scan(&mut self, term: &Term<Replies>, query: &str, wanted: usize) {
+        self.query.clear();
+        self.query.push_str(query);
+        self.total = 0;
+        self.first = None;
+        self.last = None;
+        self.hits.clear();
+        // Page around the requested match. For a new query retain the first
+        // page as Enter follows the newest match with the oldest one.
+        self.offset = wanted.saturating_sub(SEARCH_PAGE / 2);
+        let pattern: Vec<_> = query.chars().map(|ch| ch.to_ascii_lowercase()).collect();
+        if pattern.is_empty() {
+            return;
+        }
+        // KMP uses a ring of coordinates proportional to the pattern length.
+        let n = pattern.len();
+        let mut prefix = vec![0usize; n];
+        for i in 1..n {
+            let mut j = prefix[i - 1];
+            while j > 0 && pattern[i] != pattern[j] {
+                j = prefix[j - 1];
+            }
+            if pattern[i] == pattern[j] {
+                j += 1;
+            }
+            prefix[i] = j;
+        }
+        let mut points = vec![Point::new(Line(0), Column(0)); n];
+        let mut slot = 0;
+        let mut matched = 0;
+        let top = term.grid().topmost_line().0;
+        let height = term.grid().screen_lines() as i32;
+        visit_cells(term, top, height - 1, |ch, point| {
+            let ch = ch.to_ascii_lowercase();
+            // Only a candidate match needs a slot in the coordinate ring.
+            if matched == 0 && ch != pattern[0] {
+                return;
+            }
+            points[slot] = point;
+            slot += 1;
+            if slot == n {
+                slot = 0;
+            }
+            while matched != 0 && ch != pattern[matched] {
+                matched = prefix[matched - 1];
+            }
+            if ch == pattern[matched] {
+                matched += 1;
+            }
+            if matched == n {
+                self.total += 1;
+                let hit = (points[slot], point);
+                self.last = Some(hit);
+                if self.total == 1 {
+                    self.first = Some(hit);
+                }
+                if self.total > self.offset && self.hits.len() < SEARCH_PAGE {
+                    self.hits.push(hit);
+                }
+                matched = 0;
+            }
+        });
+    }
+
+    fn locate(
+        &mut self,
+        term: &mut Term<Replies>,
+        query: &str,
+        previous: usize,
+        step: i32,
+    ) -> (usize, usize) {
+        use alacritty_terminal::{
+            index::Side,
+            selection::{Selection, SelectionType},
+        };
+        term.selection = None;
+        let wanted = match step.signum() {
+            1 if previous != 0 => previous + 1,
+            -1 => previous.saturating_sub(1),
+            _ => 0,
+        };
+        if self.query != query
+            || (wanted > 0 && wanted <= self.total && self.hit(wanted).is_none())
+        {
+            self.scan(term, query, wanted);
+        }
+        let total = self.total;
+        if total == 0 {
+            return (0, 0);
+        }
+        let index = if wanted > total && step > 0 {
+            1
+        } else if wanted == 0 || wanted > total {
+            total
+        } else {
+            wanted
+        };
+        let Some((start, end)) = self.hit(index) else {
+            return (0, 0);
+        };
+        let top = term.grid().topmost_line().0;
+        let height = term.grid().screen_lines() as i32;
+        let current = -(term.grid().display_offset() as i32);
+        if start.line.0 < current || end.line.0 >= current + height {
+            let target = (start.line.0 - height / 3).max(end.line.0 - height + 1)
+                .min(start.line.0).clamp(top, 0);
+            term.scroll_display(Scroll::Delta(current - target));
+        }
+        let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
+        selection.update(end, Side::Right);
+        term.selection = Some(selection);
+        (index, total)
+    }
+}
+
+#[cfg(test)]
 fn locate_text(term: &mut Term<Replies>, query: &str, previous: usize, step: i32) -> (usize, usize) {
-    use alacritty_terminal::{
-        index::Side,
-        selection::{Selection, SelectionType},
-    };
-    term.selection = None;
-    let pattern: Vec<_> = query.chars().map(|ch| ch.to_ascii_lowercase()).collect();
-    if pattern.is_empty() {
-        return (0, 0);
-    }
-    // KMP plus a ring of grid coordinates. Memory is proportional to the query
-    // even if the terminal contains one huge wrapped line or millions of hits.
-    let n = pattern.len();
-    let mut prefix = vec![0usize; n];
-    for i in 1..n {
-        let mut j = prefix[i - 1];
-        while j > 0 && pattern[i] != pattern[j] {
-            j = prefix[j - 1];
-        }
-        if pattern[i] == pattern[j] {
-            j += 1;
-        }
-        prefix[i] = j;
-    }
-    let mut points = vec![Point::new(Line(0), Column(0)); n];
-    let mut slot = 0;
-    let mut matched = 0;
-    let mut total = 0;
-    let mut first = None;
-    let mut last = None;
-    let mut chosen = None;
-    let wanted = match step.signum() {
-        1 if previous != 0 => previous + 1,
-        -1 => previous.saturating_sub(1),
-        _ => 0,
-    };
-    let top = term.grid().topmost_line().0;
-    let height = term.grid().screen_lines() as i32;
-    visit_cells(term, top, height - 1, |ch, point| {
-        let ch = ch.to_ascii_lowercase();
-        points[slot] = point;
-        slot += 1;
-        if slot == n {
-            slot = 0;
-        }
-        while matched != 0 && ch != pattern[matched] {
-            matched = prefix[matched - 1];
-        }
-        if ch == pattern[matched] {
-            matched += 1;
-        }
-        if matched == n {
-            total += 1;
-            last = Some((total, points[slot], point));
-            if total == 1 {
-                first = last;
-            }
-            if total == wanted {
-                chosen = last;
-            }
-            matched = 0;
-        }
-    });
-    let fallback = if wanted > total && step > 0 { first } else { last };
-    let Some((index, start, end)) = chosen.or(fallback) else {
-        return (0, 0);
-    };
-    let current = -(term.grid().display_offset() as i32);
-    if start.line.0 < current || end.line.0 >= current + height {
-        let target = (start.line.0 - height / 3).max(end.line.0 - height + 1)
-            .min(start.line.0).clamp(top, 0);
-        term.scroll_display(Scroll::Delta(current - target));
-    }
-    let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
-    selection.update(end, Side::Right);
-    term.selection = Some(selection);
-    (index, total)
+    SearchPage::default().locate(term, query, previous, step)
 }
 
 impl Drop for Session {
@@ -855,6 +946,52 @@ mod lookup_tests {
         let mut parser: Processor = Processor::new();
         parser.advance(&mut term, output.as_bytes());
         term
+    }
+
+    #[test]
+    fn bounded_page_preserves_totals_and_both_wraparound_endpoints() {
+        let n = 2 * SEARCH_PAGE + 127;
+        let mut term = terminal(80, 4, &"a".repeat(n));
+        let mut page = SearchPage::default();
+        assert_eq!(page.locate(&mut term, "A", 0, 0), (n, n));
+        assert_eq!(page.hits.len(), SEARCH_PAGE);
+        assert_eq!(page.locate(&mut term, "A", n, 1), (1, n));
+        assert_eq!(page.locate(&mut term, "A", 1, -1), (n, n));
+        assert_eq!(page.locate(&mut term, "A", n, -1), (n - 1, n));
+        assert!(page.offset > 0);
+        assert_eq!(page.locate(&mut term, "A", n, 1), (1, n));
+        assert_eq!(page.locate(&mut term, "A", 1, 1), (2, n));
+        assert_eq!(page.offset, 0);
+        assert_eq!(page.locate(&mut term, "aa", 0, 0), (n / 2, n / 2));
+        assert_eq!(term.selection_to_string().as_deref(), Some("aa"));
+        assert!(page.hits.len() <= SEARCH_PAGE);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn pty_output_invalidates_cached_misses_even_after_paint() {
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", "read x; printf 'kernel kernel'"]);
+        let mut pane =
+            Session::spawn("test", cmd, tokio::sync::mpsc::channel(1).0, None, None).unwrap();
+        assert_eq!(pane.find_text("kernel", 0), (0, 0));
+        // Use the input channel directly. No call to send() clears the page.
+        pane.tx.send(b"go\r".to_vec()).unwrap();
+        for _ in 0..150 {
+            thread::sleep(std::time::Duration::from_millis(20));
+            pane.poll();
+            if pane.ended {
+                break;
+            }
+        }
+        assert!(pane.ended);
+        let _ = pane.changed_rows(false);
+        assert_eq!(pane.find_text("kernel", 1), (2, 2));
+        assert_eq!(pane.find_text("kernel", 1), (1, 2));
+        assert_eq!(pane.selected().as_deref(), Some("kernel"));
+        pane.clear_find();
+        assert!(pane.search.hits.is_empty());
+        assert!(pane.selected().is_none());
     }
 
     #[test]

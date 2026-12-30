@@ -4,6 +4,15 @@ use super::*;
 use fluxterm::monitor::Container;
 use std::{cmp::Ordering, collections::BTreeSet};
 
+// Build at most one page of rows on terminal repaint. Always use absolute
+// snapshot indices: process links and memory totals use that same numbering.
+const PAGE_SIZE: usize = 10;
+fn container_range(page: usize, total: usize) -> std::ops::Range<usize> {
+    let last = total.saturating_sub(1) / PAGE_SIZE;
+    let start = page.min(last) * PAGE_SIZE;
+    start..start.saturating_add(PAGE_SIZE).min(total)
+}
+
 pub(super) struct CardState {
     groups: Vec<Vec<usize>>,
     totals: Vec<Option<String>>,
@@ -12,6 +21,7 @@ pub(super) struct CardState {
     open: BTreeSet<String>,
     full: BTreeSet<String>,
     selected: Option<(String, String)>,
+    page: usize,
     initialized: bool,
     scroll: ScrollHandle,
 }
@@ -26,6 +36,7 @@ impl Default for CardState {
             open: BTreeSet::new(),
             full: BTreeSet::new(),
             selected: None,
+            page: 0,
             initialized: false,
             scroll: ScrollHandle::new(),
         }
@@ -69,6 +80,7 @@ impl CardState {
     }
 
     fn follow(&mut self, sample: &Snapshot, index: usize) {
+        self.page = index / PAGE_SIZE;
         self.open.clear();
         for d in &sample.devices {
             if d.owners.iter().any(|group| group.container == Some(index)) {
@@ -78,6 +90,7 @@ impl CardState {
     }
 
     pub(super) fn sync(&mut self, sample: &Snapshot) {
+        self.page = container_range(self.page, sample.containers.len()).start / PAGE_SIZE;
         self.groups.clear();
         let mut models = std::collections::HashMap::new();
         for (i, model) in sample.models.iter().enumerate() {
@@ -193,6 +206,51 @@ fn rule() -> Div {
 }
 
 impl Desk {
+    fn container_pager(&self, total: usize, cx: &mut Context<Self>) -> Div {
+        let range = container_range(self.expanded_cards.page, total);
+        let page = range.start / PAGE_SIZE;
+        let mut bar = div().flex_none().flex().items_center().gap_2().h(px(28.))
+            .child(small(format!("{}–{} / {total}", range.start + 1, range.end)).flex_1());
+        for (id, label, enabled, target) in [
+            ("containers-prev", "‹ 上一页", page > 0, page.saturating_sub(1)),
+            ("containers-next", "下一页 ›", range.end < total, page + 1),
+        ] {
+            bar = bar.child(div().id(id).px_1().rounded_sm().child(label)
+                .text_color(rgb(if enabled { ui().accent } else { ui().muted }))
+                .when(enabled, |d| d.cursor_pointer().hover(|d| d.bg(rgb(ui().hover)))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        let Some(a) = &s.stats else { return };
+                        let state = &mut s.expanded_cards;
+                        state.page = container_range(target, a.containers.len()).start / PAGE_SIZE;
+                        // An explicit page change ends owner tracking. Keep
+                        // the open cards, and don't snap back on refresh.
+                        state.selected = None;
+                        s.manage = None;
+                        cx.notify()
+                    }))));
+        }
+        bar
+    }
+
+    // A sample can reorder the rows between mouse-down and mouse-up. Give
+    // the GPUI element and its handler a stable identity, not a row number.
+    pub(super) fn owner_link(
+        &self, label: Div, kind: &str, c: &Container, cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let revision = self.revision;
+        let (engine, id) = (c.engine.clone(), c.id.clone());
+        label.id(SharedString::from(format!("{kind}-{engine}-{id}")))
+            .cursor_pointer().hover(|d| d.text_color(rgb(ui().accent)))
+            .on_click(cx.listener(move |s, _, _, cx| {
+                if s.revision != revision { return; }
+                if let Some(index) = s.stats.as_ref().and_then(|a| {
+                    a.containers.iter().position(|item| item.engine == engine && item.id == id)
+                }) {
+                    s.inspect_container(index, cx)
+                }
+            }))
+    }
+
     pub(super) fn inspect_container(&mut self, i: usize, cx: &mut Context<Self>) {
         let Some(sample) = self.stats.as_ref() else { return };
         let Some(c) = sample.containers.get(i) else { return };
@@ -235,10 +293,8 @@ impl Desk {
                 .when(selected, |d| d.rounded_sm().bg(rgb(ui().active)));
             let name = div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(ui().success)).child(group.label.clone());
-            heading = if let Some(index) = group.container {
-                heading.child(name.id(SharedString::from(format!("owner-{i}-{group_idx}")))
-                    .cursor_pointer().hover(|d| d.text_color(rgb(ui().accent)))
-                    .on_click(cx.listener(move |s, _, _, cx| s.inspect_container(index, cx))))
+            heading = if let Some(c) = group.container.and_then(|index| self.stats.as_ref()?.containers.get(index)) {
+                heading.child(self.owner_link(name, &format!("owner-{i}"), c, cx))
             } else {
                 heading.child(name)
             };
@@ -533,8 +589,12 @@ impl Desk {
         if !hops.is_empty() && !a.containers.is_empty() {
             side = side.child(small("跟随 SSH · 只读监控"));
         }
-        for (i, c) in a.containers.iter().enumerate() {
-            side = side.child(self.container_row(i, c, cx))
+        let total = a.containers.len();
+        if total > PAGE_SIZE {
+            side = side.child(self.container_pager(total, cx))
+        }
+        for i in container_range(state.page, total) {
+            side = side.child(self.container_row(i, &a.containers[i], cx))
         }
         if a.containers.is_empty() {
             side = side.child(small(if a.engines.is_empty() && a.warnings.iter().any(|w| w.starts_with("docker") || w.starts_with("podman")) {
@@ -572,7 +632,49 @@ impl Desk {
 
 #[cfg(test)]
 mod tests {
-    use super::{CardState, Snapshot};
+    use super::{CardState, Snapshot, PAGE_SIZE, container_range};
+    #[test]
+    fn container_pages_bound_repaint_and_cover_the_sample_once() {
+        for count in [0, 1, 2, PAGE_SIZE, PAGE_SIZE + 1, 2 * PAGE_SIZE, 1003] {
+            let pages = count.div_ceil(PAGE_SIZE);
+            let mut seen = Vec::new();
+            for page in 0..pages {
+                let range = container_range(page, count);
+                assert!(range.len() <= PAGE_SIZE);
+                seen.extend(range);
+            }
+            assert_eq!(seen, (0..count).collect::<Vec<_>>());
+        }
+        assert_eq!(container_range(99, 0), 0..0);
+        assert_eq!(container_range(99, PAGE_SIZE), 0..PAGE_SIZE);
+        assert_eq!(container_range(99, PAGE_SIZE + 1), PAGE_SIZE..PAGE_SIZE + 1);
+    }
+    #[test]
+    fn selected_owner_follows_reordering_between_pages() {
+        let id = "b".repeat(64);
+        let mut log = String::new();
+        for i in 0..PAGE_SIZE {
+            log.push_str(&format!("BOX|docker|{i:064x}|worker-{i}|running\n"));
+        }
+        log.push_str(&format!("BOX|docker|{id}|active|running\nGPU|0|aa|H100|10|2048|4096|100|200|50\nPROC|aa|1|1024|{id}|task|0|smi"));
+        let mut sample = Snapshot::parse(&log);
+        let mut view = CardState::default();
+        view.selected = Some(("docker".to_owned(), id));
+        view.sync(&sample);
+        assert_eq!(view.page, 1);
+        assert_eq!(view.usage(PAGE_SIZE), Some("1.0 GiB"));
+        assert!(view.usage(0).is_none());
+        sample.containers.swap(0, PAGE_SIZE);
+        sample.devices[0].owners[0].container = Some(0);
+        view.sync(&sample);
+        assert_eq!(view.page, 0);
+        assert_eq!(view.usage(0), Some("1.0 GiB"));
+        assert!(view.usage(PAGE_SIZE).is_none());
+        view.page = 8;
+        view.sync(&Snapshot::default());
+        assert_eq!(view.page, 0);
+        assert!(view.selected.is_none());
+    }
     #[test]
     fn hot_card_sort_and_manual_collapse_survive_samples() {
         let sample = Snapshot::parse(

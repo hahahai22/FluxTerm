@@ -313,6 +313,8 @@ impl Snapshot {
                     "docker timeout" | "podman timeout" => format!("{} 列表查询超时", e.split_whitespace().next().unwrap()),
                     "docker stats" | "podman stats" => format!("{e} 未返回资源用量"),
                     "nvidia-smi" => "NVIDIA 指标不可用，请检查驱动与权限".into(),
+                    "nvidia-smi timeout" => "NVIDIA 查询超时，本轮跳过后续 NVIDIA 查询".into(),
+                    "nvidia-smi processes" => "NVIDIA 进程显存查询失败，归属信息可能不完整".into(),
                     _ => format!("{e} 无法访问，请检查服务和权限"),
                 }),
                 _ if !l.is_empty() && a.notes.len() < 100 => {
@@ -523,6 +525,18 @@ mod tests {
         let s = Snapshot::parse("NODE|gpu-02\nERR|nvidia-smi\nENGINE|docker\nRUN|docker|test|running");
         assert_eq!(s.containers.len(), 1);
         assert!(!s.warnings.is_empty());
+        let s = Snapshot::parse(concat!(
+            "ERR|nvidia-smi timeout\n",
+            "ACC|NPU|| 0 910B2 | OK | 267.4 53 0 / 0 |\n",
+            "ACC|NPU|| 0 | 0000:41:00.0 | 82 1024 / 16000 50176 / 65536 |\n",
+            "ENGINE|docker\nRUN|docker|inference|running\n",
+        ));
+        assert_eq!(s.models, ["昇腾 910B2"]);
+        assert_eq!(s.containers[0].name, "inference");
+        assert!(s.warnings[0].contains("超时"));
+        let s = Snapshot::parse("GPU|0|gpu-0|H100|21|256|4096|||\nERR|nvidia-smi processes");
+        assert_eq!(s.models, ["H100"]);
+        assert!(s.warnings[0].contains("进程显存"));
     }
     #[test]
     fn metrics() {

@@ -29,6 +29,21 @@ mod profile_core {
             black_box(pane.poll_visible(false));
             black_box(pane.take_route_change());
         });
+        // Separate a new search from stepping through a stable log.
+        // Neither measurement includes GUI painting or input dispatch.
+        let found = pane.find_text("matmul", 0);
+        println!("BENCH matmul matches {}", found.1);
+        assert!(found.1 >= 10_000 && found.0 == found.1);
+        measure_metric("search_new_10k", 20, || {
+            pane.clear_find();
+            black_box(pane.find_text(black_box("matmul"), 0));
+        });
+        assert_eq!(pane.find_text("matmul", 1), (1, found.1));
+        measure_metric("search_next_10k", 50, || {
+            black_box(pane.find_text(black_box("matmul"), 1));
+        });
+        assert_eq!(pane.selected().as_deref(), Some("matmul"));
+        pane.clear_find();
         pane.send("done\r");
         let mut log = String::new();
         for k in 0..8 {

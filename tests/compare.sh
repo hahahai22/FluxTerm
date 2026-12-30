@@ -5,7 +5,8 @@ root=$PWD
 export CARGO_TARGET_DIR="$root/target"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-for rev in a4565777be43a983c68394f265f420150cfc8805 HEAD; do
+# v0.13.0 introduced the search API exercised by this benchmark.
+for rev in 17f829ef9d8a0a5fed69165d1739e0778f9b879b HEAD; do
   mkdir "$work/$rev"
   git archive "$rev" | tar -x -C "$work/$rev"
   (

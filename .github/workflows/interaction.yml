@@ -49,6 +49,12 @@ jobs:
         with:
           name: Interaction
           path: |
+            /tmp/Aliases.png
+            /tmp/Completed.png
+            /tmp/Direct.png
+            /tmp/Narrow.png
+            /tmp/Restored.png
+            /tmp/Wide.png
             /tmp/Block.png
             /tmp/Palette.png
             /tmp/Find.png

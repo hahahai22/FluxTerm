@@ -1,4 +1,42 @@
 # Sourced by the isolated X11 desktop test after the demo is ready.
+# The config lives under a temporary HOME. Select an actual loopback alias.
+printf 'Include "%s/config"\n' "$FT_CONFIG_HOME" >> "$HOME/.ssh/config"
+xdotool key ctrl+shift+t
+sleep 1
+xdotool type --delay 80 gpu
+xdotool key Down Down
+sleep .5
+import -window root /tmp/Aliases.png
+xdotool key Escape
+sleep .3
+xdotool key ctrl+shift+t
+sleep 1
+xdotool type --delay 80 comp
+xdotool key Down
+sleep .5
+xdotool key Tab
+sleep .4
+import -window root /tmp/Completed.png
+xdotool key Return
+sleep 5
+check_title compute
+type_line 'clear; hostname; docker top fluxterm-demo -eo pid,comm'
+sleep 2
+import -window root /tmp/Direct.png
+xdotool windowsize "$win" 615 645
+sleep 3
+import -window root /tmp/Narrow.png
+xdotool key ctrl+shift+b
+sleep .6
+xdotool key ctrl+shift+b
+sleep 3
+import -window root /tmp/Restored.png
+xdotool windowsize "$win" 1240 780
+sleep 3
+import -window root /tmp/Wide.png
+xdotool key ctrl+shift+w
+sleep 3
+check_title local
 xdotool key ctrl+shift+k
 sleep .5
 import -window root /tmp/Palette.png
