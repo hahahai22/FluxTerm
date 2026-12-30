@@ -4,7 +4,7 @@ use fluxterm::monitor::{Action, Container, Snapshot, control};
 use gpui::{prelude::*, *};
 
 fn still_running(a: &Snapshot, id: &str, target: &(String, String)) -> bool {
-    id.len() == 64 && a.error.is_empty() && a.hops.is_empty() && a.containers.iter().any(|item| {
+    id.len() == 64 && !a.inventory_only && a.error.is_empty() && a.hops.is_empty() && a.containers.iter().any(|item| {
         item.engine == target.0 && item.name == target.1 && item.id == id && item.status == "running"
     })
 }
@@ -13,6 +13,7 @@ impl Desk {
     pub(super) fn container_row(&self, index: usize, c: &Container, width: f32, cx: &mut Context<Self>) -> Div {
         let revision = self.revision;
         let running = c.status == "running";
+        let browsing = self.browsing();
         let key = if c.id.is_empty() {
             format!("{}-name-{}", c.engine, c.name)
         } else {
@@ -21,7 +22,7 @@ impl Desk {
         let expanded = self.manage.as_ref() == Some(&key);
         let available =
             !self.panes[self.active].ended && !self.paused && self.visible && !self.tab_data[self.active].control.busy
-                && self.stats.as_ref().is_some_and(|a| a.error.is_empty() && a.hops.is_empty());
+                && self.stats.as_ref().is_some_and(|a| !a.inventory_only && a.error.is_empty() && a.hops.is_empty());
         let pane = &self.panes[self.active];
         let current = !pane.ended && pane.target.as_ref().is_some_and(|(engine, _)| *engine == c.engine)
             && pane.container_id.as_deref() == Some(c.id.as_str());
@@ -46,7 +47,7 @@ impl Desk {
             .border_color(rgb(ui().border))
             .when(linked, |d| d.bg(rgb(ui().active)).rounded_md())
             .child(
-                line.child(small(if running { c.engine.clone() } else {
+                line.child(small(if browsing { c.state().to_owned() } else if running { c.engine.clone() } else {
                         format!("{} · {}", c.engine, c.state())
                     }))
                     .when(current, |d| d.child(small("当前").text_color(rgb(ui().success))))
@@ -83,12 +84,18 @@ impl Desk {
                                 .child(if expanded { "收起" } else { "···" })
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     if revision != s.revision { return; }
+                                    s.end_inventory_edit();
                                     s.manage = (!expanded).then(|| key.clone());
                                     cx.notify()
                                 })),
                         )
                     }),
             );
+        if browsing {
+            let identity = c.id.get(..12).unwrap_or("只读");
+            row = row.child(small(format!("{}  ·  {identity}", c.engine)));
+        }
+        if self.stats.as_ref().is_some_and(|s| s.inventory_only) { return row; }
         if running || usage.is_some() {
             // Container CPU is reported per logical core and can exceed 100%.
             // Use the bounded memory-limit reading for the adjacent bar.
@@ -123,7 +130,7 @@ impl Desk {
                     }
                 }
                 row = row.child(cards);
-            } else if running {
+            } else if running && !c.id.is_empty() {
                 let hint = if map.incomplete { "用卡归属信息不足" } else { "未观测到用卡" };
                 row = row.child(small(hint).mt_1());
             }
@@ -155,6 +162,7 @@ impl Desk {
                         .child(action.label())
                         .on_click(cx.listener(move |s, _, _, cx| {
                             if revision != s.revision || s.tab_data[s.active].control.busy { return; }
+                            s.end_inventory_edit();
                             s.ime.clear();
                             s.pending = Some((item.clone(), action));
                             cx.notify()
@@ -276,7 +284,7 @@ impl Desk {
             || p.ended
             || !self.visible
             || !self.stats.as_ref().is_some_and(|snap| {
-                snap.error.is_empty() && snap.hops.is_empty() && snap.containers.iter().any(|c| {
+                !snap.inventory_only && snap.error.is_empty() && snap.hops.is_empty() && snap.containers.iter().any(|c| {
                     c.engine == item.engine
                         && c.id == item.id
                         && c.name == item.name
@@ -333,6 +341,9 @@ mod tests {
         let mut sample = Snapshot::parse(&format!("BOX|docker|{id}|serve|running"));
         assert!(still_running(&sample, &id, &target));
         assert!(!still_running(&sample, &"b".repeat(64), &target));
+        sample.inventory_only = true;
+        assert!(!still_running(&sample, &id, &target));
+        sample.inventory_only = false;
         sample.hops.push("other".to_owned());
         assert!(!still_running(&sample, &id, &target));
         sample.hops.clear();

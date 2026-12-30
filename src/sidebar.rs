@@ -7,8 +7,8 @@ use std::{cmp::Ordering, collections::BTreeSet};
 
 // Build at most one page of rows on terminal repaint. Always use absolute
 // snapshot indices: process links and memory totals use that same numbering.
-const PAGE_SIZE: usize = 10;
-fn container_range(page: usize, total: usize) -> std::ops::Range<usize> {
+pub(super) const PAGE_SIZE: usize = 10;
+pub(super) fn container_range(page: usize, total: usize) -> std::ops::Range<usize> {
     let last = total.saturating_sub(1) / PAGE_SIZE;
     let start = page.min(last) * PAGE_SIZE;
     start..start.saturating_add(PAGE_SIZE).min(total)
@@ -25,7 +25,8 @@ pub(super) struct CardState {
     single_card: bool,
     page: usize,
     initialized: bool,
-    scroll: ScrollHandle,
+    pub(super) scroll: ScrollHandle,
+    pub(super) browser: inventory::Browser,
 }
 
 impl Default for CardState {
@@ -42,6 +43,7 @@ impl Default for CardState {
             page: 0,
             initialized: false,
             scroll: ScrollHandle::new(),
+            browser: inventory::Browser::default(),
         }
     }
 }
@@ -133,7 +135,7 @@ impl CardState {
             self.groups[slot].push(i);
         }
         self.sort(sample);
-        if !self.initialized && let Some((engine, id)) = pinned && sample.error.is_empty() {
+        if !self.initialized && !sample.inventory_only && let Some((engine, id)) = pinned && sample.error.is_empty() {
             // A container shell belongs to this exact host workload. Avoid
             // opening an unrelated hot device if no assignment was observed.
             self.initialized = true;
@@ -283,7 +285,9 @@ impl Desk {
     }
 
     fn container_pager(&self, total: usize, cx: &mut Context<Self>) -> Div {
-        let range = container_range(self.expanded_cards.page, total);
+        let browsing = self.browsing();
+        let page = if browsing { self.expanded_cards.browser.page } else { self.expanded_cards.page };
+        let range = container_range(page, total);
         let page = range.start / PAGE_SIZE;
         let mut bar = div().flex_none().flex().items_center().gap_2().h(px(28.))
             .child(small(format!("{}–{} / {total}", range.start + 1, range.end)).flex_1());
@@ -296,6 +300,13 @@ impl Desk {
                 .when(enabled, |d| d.cursor_pointer().hover(|d| d.bg(rgb(ui().hover)))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         let state = &mut s.expanded_cards;
+                        if browsing {
+                            state.browser.page = container_range(target, state.browser.rows.len()).start / PAGE_SIZE;
+                            state.scroll.scroll_to_item(0);
+                            s.manage = None;
+                            cx.notify();
+                            return;
+                        }
                         state.page = container_range(target, state.map.rows.len()).start / PAGE_SIZE;
                         // An explicit page change ends owner tracking. Keep
                         // the open cards, and don't snap back on refresh.
@@ -318,6 +329,10 @@ impl Desk {
             .cursor_pointer().hover(|d| d.text_color(rgb(ui().accent)))
             .on_click(cx.listener(move |s, _, _, cx| {
                 if s.revision != revision { return; }
+                if s.browsing() {
+                    s.show_inventory(false, cx);
+                    s.expanded_cards.selected = None;
+                }
                 let Some(sample) = s.stats.as_ref() else { return; };
                 if let Some(index) = sample.containers.iter().position(|c| c.engine == engine && c.id == id) {
                     s.expanded_cards.inspect(sample, index, device.as_deref());
@@ -396,21 +411,20 @@ impl Desk {
             "已暂停"
         } else if self.stats.is_none() && host != "local" {
             if self.tab_data[self.active].ready || cfg!(windows) { "采集中" } else { "等待登录" }
+        } else if self.stats.as_ref().is_some_and(|s| s.inventory_only && s.error.is_empty()) {
+            "采集中"
         } else if self.stats.as_ref().is_some_and(|s| !s.error.is_empty()) {
             "重试中"
         } else {
             "10 s"
         };
-        let mut side = div()
-            .id("stats")
-            .track_scroll(&self.expanded_cards.scroll)
+        let browsing = self.browsing();
+        let mut frame = div().flex().flex_col().min_h_0()
             .border_l_1()
             .border_color(rgb(ui().border))
             .w(px(width))
             .flex_none()
-            .overflow_y_scroll()
             .px(px(15.))
-            .pb_4()
             .bg(rgb(ui().panel))
             .text_size(px(12.))
             .line_height(px(20.))
@@ -485,12 +499,17 @@ impl Desk {
                                 cx.notify()
                             })),
                     ),
-            );
+            ).child(self.inventory_tabs(cx));
+        if browsing && !ended {
+            frame = frame.child(self.inventory_search(cx));
+        }
+        let mut side = div().id("stats").track_scroll(&self.expanded_cards.scroll)
+            .flex_1().min_h_0().overflow_y_scroll().pb_4();
         if ended {
-            return side.child("会话已结束 · 点击 ↻ 重连");
+            return frame.child(side.child("会话已结束 · 点击 ↻ 重连"));
         }
         let Some(a) = &self.stats else {
-            return side.child(
+            return frame.child(side.child(
                 small(if self.paused || !self.visible {
                     "监控已暂停"
                 } else if host == "local" || self.tab_data[self.active].ready || cfg!(windows) {
@@ -499,7 +518,7 @@ impl Desk {
                     "请在终端完成登录和主机指纹确认。"
                 })
                 .mt_3(),
-            );
+            ));
         };
         if !hops.is_empty() {
             let route = std::iter::once(host.as_str()).chain(hops.iter().map(String::as_str))
@@ -510,137 +529,156 @@ impl Desk {
             side = side.child(div().mt_3().text_color(rgb(ui().warning))
                 .child(a.error.clone()));
             if a.node.is_empty() {
-                return side.child(small("将自动重试，也可点 ↻ 刷新"));
+                return frame.child(side.child(small("将自动重试，也可点 ↻ 刷新")));
             }
             side = side.child(small("以下是上次成功的数据 · 暂停容器操作"));
         }
+        if a.session_docker {
+            side = side.child(small("Docker · 当前终端的本地套接字 · 只读").mt_2());
+        }
         for warning in &a.warnings {
+            if browsing && !warning.starts_with("docker") && !warning.starts_with("podman") { continue; }
             side = side.child(div().mt_2().text_color(rgb(ui().warning)).child(warning.clone()));
         }
-        if host == "local" && hops.is_empty() && a.gpus.is_empty() && a.engines.is_empty() {
-            side = side.child(div().id("monitor-ssh").cursor_pointer().mt_2()
-                .text_color(rgb(ui().accent)).child("正在监控本机 · 新建 SSH 监控会话 ↗")
-                .on_click(cx.listener(|s, _, _, cx| s.open_ssh(cx))));
-        }
-        let family = |name: &str| {
-            if name.starts_with("昇腾") {
-                "NPU"
-            } else if name.starts_with("海光") {
-                "DCU"
-            } else if name.starts_with("昆仑芯") {
-                "XPU"
-            } else if name.starts_with("寒武纪") {
-                "MLU"
-            } else {
-                "GPU"
-            }
-        };
-        let category =
-            if a.models.is_empty() || a.models.iter().any(|m| family(m) != family(&a.models[0])) {
-                "加速卡"
-            } else {
-                family(&a.models[0])
-            };
         let state = &self.expanded_cards;
-        side = side.child(title("▤", category, Some(a.gpus.len()), a.power.clone()));
-        if !a.gpus.is_empty() {
-            for (group_idx, group) in state.groups.iter().enumerate() {
-                let model = &a.models[group[0]];
-                let labels = ["卡号", if family(model) == "NPU" { "AICore" } else { "利用率" },
-                    "显存", "功耗", "温度"];
-                let mut header = grid().h(px(25.)).text_size(px(11.)).text_color(rgb(ui().muted));
-                for (j, label) in labels.iter().enumerate() {
-                    let arrow = if j != state.column { "" } else if state.descending { "↓" } else { "↑" };
-                    header = header.child(
-                        column(width, j).id(("metric-sort", group_idx * 5 + j))
-                            .cursor_pointer().hover(|d| d.text_color(rgb(ui().accent)))
-                            .child(format!("{label}{arrow}"))
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                let state = &mut s.expanded_cards;
-                                state.descending = if state.column == j { !state.descending } else { j != 0 };
-                                state.column = j;
-                                if let Some(a) = &s.stats {
-                                    state.sort(a);
-                                }
-                                cx.notify()
-                            }))
-                    );
-                }
-                side = side.child(small(model.clone()).mt_1()).child(header);
-                for &i in group {
-                    let card = &a.devices[i];
-                    let key = card.key.clone();
-                    let valid = state.map.cards[i].unique;
-                    let open = valid && state.open.contains(&key);
-                    let values = &a.gpus[i];
-                    let mut row = grid().h(px(33.));
-                    for (j, text) in values.iter().enumerate() {
-                        if matches!(j, 1 | 2) {
-                            let colors = if j == 1 { ui().compute } else { ui().memory };
-                            row = row.child(column(width, j)
-                                .child(meter(text, column_width(width, j) - 6., colors)));
-                            continue;
-                        }
-                        let color = match j {
-                            0 => if open { ui().accent } else { ui().muted },
-                            4 if reading(text).is_some_and(|n| n >= 80.) => ui().warning,
-                            _ => ui().fg,
-                        };
-                        let label = if j == 0 {
-                            format!("{} {text}", if !valid { "?" } else if open { "▾" } else { "▸" })
-                        } else {
-                            text.clone()
-                        };
-                        row = row.child(column(width, j).text_color(rgb(color)).child(label));
-                    }
-                    side = side.child(
-                        row.id(("gpu", i)).when(valid, |d| d.cursor_pointer())
-                            .when(open, |d| d.bg(rgb(ui().active)))
-                            .hover(|d| d.bg(rgb(ui().hover)))
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                if !valid { return; }
-                                let state = &mut s.expanded_cards;
-                                state.selected = None;
-                                if !state.open.remove(&key) {
-                                    state.open.insert(key.clone());
-                                }
-                                cx.notify()
-                            })),
-                    );
-                    if open {
-                        side = side.child(self.process_panel(i, card, cx))
-                    }
-                }
+        let (rows, page) = if browsing {
+            if a.inventory_only && a.error.is_empty() {
+                side = side.child(small("已读取列表 · 正在采集资源用量…").mt_2());
             }
-            side = side.child(rule()).child(
-                div().flex().items_center().justify_between().h(px(32.))
-                    .child(small("显存合计"))
-                    .child(a.total.clone()),
-            );
+            if a.inventory_failed() || a.engines.is_empty() || a.containers.is_empty() {
+                side = side.child(self.inventory_help(a, cx));
+            }
+            (&state.browser.rows, state.browser.page)
         } else {
-            side = side.child(small("未读到加速卡指标 · 检查驱动及命令路径"))
-        }
-        if state.map.cards.iter().any(|c| !c.unique) {
-            side = side.child(small("? 设备标识缺失或重复，已暂停对应的进程关联").mt_2());
-        }
-        if !a.unmapped.is_empty() {
-            side = side.child(small(format!("卡号待核对 · {} 条记录", a.unmapped.len())).mt_2());
-            for line in &a.unmapped { side = side.child(small(line.clone())) }
-        }
-        let node = if a.node.is_empty() { hops.last().unwrap_or(&host) } else { &a.node };
-        let total = state.map.rows.len();
-        let caption = if state.map.scope == Scope::Machine { node.clone() }
-            else { format!("{} · {total}/{}",node, a.containers.len()) };
-        let host_meter = (width * 0.28).round();
-        side = side.child(rule())
-            .child(title("▣", "主机", None, a.cores.clone()))
-            .child(metric("CPU", &a.load, &a.cpu, host_meter, ui().compute))
-            .child(metric("内存", &a.capacity, &a.ram, host_meter, ui().memory))
-            .child(rule())
-            .child(title("⬡", "容器", Some(total), caption));
-        if !a.containers.is_empty() && (!a.devices.is_empty() || state.map.scope != Scope::Machine) {
-            side = side.child(self.scope_bar(a, cx))
-        }
+            if a.inventory_only {
+                return frame.child(side.child(small("正在读取加速卡与主机用量…").mt_2()));
+            }
+            if host == "local" && hops.is_empty() && a.gpus.is_empty() && a.engines.is_empty() {
+                side = side.child(div().id("monitor-ssh").cursor_pointer().mt_2()
+                    .text_color(rgb(ui().accent)).child("正在监控本机 · 新建 SSH 监控会话 ↗")
+                    .on_click(cx.listener(|s, _, _, cx| s.open_ssh(cx))));
+            }
+            let family = |name: &str| {
+                if name.starts_with("昇腾") {
+                    "NPU"
+                } else if name.starts_with("海光") {
+                    "DCU"
+                } else if name.starts_with("昆仑芯") {
+                    "XPU"
+                } else if name.starts_with("寒武纪") {
+                    "MLU"
+                } else {
+                    "GPU"
+                }
+            };
+            let category =
+                if a.models.is_empty() || a.models.iter().any(|m| family(m) != family(&a.models[0])) {
+                    "加速卡"
+                } else {
+                    family(&a.models[0])
+                };
+            side = side.child(title("▤", category, Some(a.gpus.len()), a.power.clone()));
+            if !a.gpus.is_empty() {
+                for (group_idx, group) in state.groups.iter().enumerate() {
+                    let model = &a.models[group[0]];
+                    let labels = ["卡号", if family(model) == "NPU" { "AICore" } else { "利用率" },
+                        "显存", "功耗", "温度"];
+                    let mut header = grid().h(px(25.)).text_size(px(11.)).text_color(rgb(ui().muted));
+                    for (j, label) in labels.iter().enumerate() {
+                        let arrow = if j != state.column { "" } else if state.descending { "↓" } else { "↑" };
+                        header = header.child(
+                            column(width, j).id(("metric-sort", group_idx * 5 + j))
+                                .cursor_pointer().hover(|d| d.text_color(rgb(ui().accent)))
+                                .child(format!("{label}{arrow}"))
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    let state = &mut s.expanded_cards;
+                                    state.descending = if state.column == j { !state.descending } else { j != 0 };
+                                    state.column = j;
+                                    if let Some(a) = &s.stats {
+                                        state.sort(a);
+                                    }
+                                    cx.notify()
+                                }))
+                        );
+                    }
+                    side = side.child(small(model.clone()).mt_1()).child(header);
+                    for &i in group {
+                        let card = &a.devices[i];
+                        let key = card.key.clone();
+                        let valid = state.map.cards[i].unique;
+                        let open = valid && state.open.contains(&key);
+                        let values = &a.gpus[i];
+                        let mut row = grid().h(px(33.));
+                        for (j, text) in values.iter().enumerate() {
+                            if matches!(j, 1 | 2) {
+                                let colors = if j == 1 { ui().compute } else { ui().memory };
+                                row = row.child(column(width, j)
+                                    .child(meter(text, column_width(width, j) - 6., colors)));
+                                continue;
+                            }
+                            let color = match j {
+                                0 => if open { ui().accent } else { ui().muted },
+                                4 if reading(text).is_some_and(|n| n >= 80.) => ui().warning,
+                                _ => ui().fg,
+                            };
+                            let label = if j == 0 {
+                                format!("{} {text}", if !valid { "?" } else if open { "▾" } else { "▸" })
+                            } else {
+                                text.clone()
+                            };
+                            row = row.child(column(width, j).text_color(rgb(color)).child(label));
+                        }
+                        side = side.child(
+                            row.id(("gpu", i)).when(valid, |d| d.cursor_pointer())
+                                .when(open, |d| d.bg(rgb(ui().active)))
+                                .hover(|d| d.bg(rgb(ui().hover)))
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    if !valid { return; }
+                                    let state = &mut s.expanded_cards;
+                                    state.selected = None;
+                                    if !state.open.remove(&key) {
+                                        state.open.insert(key.clone());
+                                    }
+                                    cx.notify()
+                                })),
+                        );
+                        if open {
+                            side = side.child(self.process_panel(i, card, cx))
+                        }
+                    }
+                }
+                side = side.child(rule()).child(
+                    div().flex().items_center().justify_between().h(px(32.))
+                        .child(small("显存合计"))
+                        .child(a.total.clone()),
+                );
+            } else {
+                side = side.child(small("未读到加速卡指标 · 检查驱动及命令路径"))
+            }
+            if state.map.cards.iter().any(|c| !c.unique) {
+                side = side.child(small("? 设备标识缺失或重复，已暂停对应的进程关联").mt_2());
+            }
+            if !a.unmapped.is_empty() {
+                side = side.child(small(format!("卡号待核对 · {} 条记录", a.unmapped.len())).mt_2());
+                for line in &a.unmapped { side = side.child(small(line.clone())) }
+            }
+            let node = if a.node.is_empty() { hops.last().unwrap_or(&host) } else { &a.node };
+            let total = state.map.rows.len();
+            let caption = if state.map.scope == Scope::Machine { node.clone() }
+                else { format!("{} · {total}/{}",node, a.containers.len()) };
+            let host_meter = (width * 0.28).round();
+            side = side.child(rule())
+                .child(title("▣", "主机", None, a.cores.clone()))
+                .child(metric("CPU", &a.load, &a.cpu, host_meter, ui().compute))
+                .child(metric("内存", &a.capacity, &a.ram, host_meter, ui().memory))
+                .child(rule())
+                .child(title("⬡", "容器", Some(total), caption));
+            if !a.containers.is_empty() && (!a.devices.is_empty() || state.map.scope != Scope::Machine) {
+                side = side.child(self.scope_bar(a, cx))
+            }
+            (&state.map.rows, state.page)
+        };
+        let total = rows.len();
         let control = &self.tab_data[self.active].control;
         if !control.message.is_empty() {
             side = side.child(
@@ -672,9 +710,15 @@ impl Desk {
         if total > PAGE_SIZE {
             side = side.child(self.container_pager(total, cx))
         }
-        for pos in container_range(state.page, total) {
-            let i = state.map.rows[pos];
+        for pos in container_range(page, total) {
+            let i = rows[pos];
             side = side.child(self.container_row(i, &a.containers[i], width, cx))
+        }
+        if browsing {
+            if total == 0 && !a.containers.is_empty() {
+                side = side.child(small("没有匹配的容器 · 请调整关键词或状态").mt_3());
+            }
+            return frame.child(side);
         }
         if !a.containers.is_empty() && total == 0 {
             side = side.child(small(if state.map.scope == Scope::Unlinked {
@@ -682,7 +726,7 @@ impl Desk {
             } else { "本轮未匹配到该卡的容器" }));
         }
         if a.containers.is_empty() {
-            side = side.child(small(if a.engines.is_empty() && a.warnings.iter().any(|w| w.starts_with("docker") || w.starts_with("podman")) {
+            side = side.child(small(if a.inventory_failed() {
                 "容器列表暂不可用"
             } else if a.engines.is_empty() {
                 "未找到 Docker / Podman，请检查命令路径"
@@ -711,7 +755,7 @@ impl Desk {
                 side = side.child(item.clone())
             }
         }
-        side
+        frame.child(side)
     }
 }
 

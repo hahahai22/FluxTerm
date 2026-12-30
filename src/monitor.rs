@@ -7,6 +7,10 @@ use tokio::{io::AsyncWriteExt, process::Command, sync::mpsc, task::JoinHandle, t
 pub type Wake = mpsc::Sender<()>;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
+    /// A first list while device and usage sampling is still in progress.
+    pub inventory_only: bool,
+    /// The login shell selected a local Docker socket unavailable to exec/control.
+    pub session_docker: bool,
     pub devices: Vec<crate::ownership::Device>,
     pub unmapped: Vec<String>,
     pub gpus: Vec<[String; 5]>,
@@ -89,6 +93,7 @@ impl Container {
             "configured" | "created" => "未启动",
             "paused" => "已暂停",
             "restarting" => "重启中",
+            "unknown" => "状态未知",
             other => other,
         }
     }
@@ -157,7 +162,7 @@ pub async fn control(host: &str, link: Option<&Link>, c: &Container, action: Act
 }
 pub fn valid_container(engine: &str, name: &str) -> bool {
     matches!(engine, "docker" | "podman")
-        && name.len() <= 128
+        && name.len() <= 1024
         && name
             .as_bytes()
             .first()
@@ -166,6 +171,44 @@ pub fn valid_container(engine: &str, name: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
 }
+
+// Docker can append comma-separated link aliases, Podman can print a Go
+// slice or a JSON array. Never pass the raw field to an exec command.
+fn inventory_name(raw: &str) -> &str {
+    let first = if let Some(list) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        list.trim().split([',', ' ', '\t']).next().unwrap_or_default()
+    } else {
+        raw.split(',').next().unwrap_or_default().trim()
+    };
+    let name = first.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(first);
+    name.strip_prefix('/').unwrap_or(name)
+}
+
+fn inventory_state(raw: &str) -> String {
+    let state = raw.to_ascii_lowercase();
+    match state.split_ascii_whitespace().next() {
+        Some("up") if state.contains("(paused)") => "paused".into(),
+        Some("up") => "running".into(),
+        Some(s @ ("exited" | "stopped" | "restarting" | "created" | "configured" | "paused")) =>
+            s.into(),
+        _ if !state.is_empty() && state.len() <= 32 && state.bytes().all(|b| b.is_ascii_alphabetic()) => state,
+        _ => "unknown".into(),
+    }
+}
+
+fn engine_warning(engine: &str, kind: &str) -> String {
+    let hint = match kind {
+        "denied" => "没有权限读取容器列表，请检查当前用户的引擎访问权限",
+        "offline" => "无法连接引擎，请检查服务状态和当前连接地址",
+        "format" => "无法解析容器列表，请检查客户端版本和 ps 输出",
+        "partial" => "容器列表不完整，请刷新重试",
+        "timeout" => "列表查询超时",
+        "stats" => "stats 未返回资源用量",
+        _ => "无法访问，请检查服务和权限",
+    };
+    format!("{engine} {hint}")
+}
+
 fn number(s: &str) -> Option<f64> {
     s.trim()
         .trim_end_matches('%')
@@ -183,6 +226,23 @@ fn memory(n: Option<f64>, d: Option<f64>) -> String {
     format!("{} / {}", value(n, "", 1), value(d, " GiB", 1))
 }
 impl Snapshot {
+    // Engine warnings keep a stable prefix. Failed stats never invalidate ps.
+    pub fn inventory_errors(&self) -> impl Iterator<Item = &str> {
+        self.warnings.iter().map(String::as_str).filter(|w| {
+            w.split_once(' ').is_some_and(|(engine, detail)| {
+                matches!(engine, "docker" | "podman") && !detail.starts_with("stats ")
+            })
+        })
+    }
+    pub fn inventory_failed(&self) -> bool {
+        self.inventory_errors().next().is_some()
+    }
+    fn warn_engine(&mut self, engine: &str, kind: &str) {
+        let warning = engine_warning(engine, kind);
+        if !self.warnings.contains(&warning) {
+            self.warnings.push(warning);
+        }
+    }
     pub fn peak_utilization(&self) -> String {
         let peak = self.gpus.iter().filter_map(|row| number(&row[1])).reduce(f64::max);
         value(peak, "%", 0)
@@ -218,6 +278,7 @@ impl Snapshot {
         let mut total = Some(0.);
 
         let mut by_name = HashMap::<(&str, &str), usize>::new();
+        let mut seen = HashMap::<(&str, bool, &str), usize>::new();
         let mut parts = Vec::<&str>::with_capacity(11);
         for l in log.lines() {
             // The ownership pass handles these once the device list is known.
@@ -234,7 +295,10 @@ impl Snapshot {
                     && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"_@.:%+-".contains(&b)) => {
                     a.hops.push(v.to_string());
                 }
-                ["ENGINE", v] => a.engines.push(v.to_string()),
+                ["ENGINE", v] if matches!(*v, "docker" | "podman") => {
+                    if !a.engines.iter().any(|e| e == *v) { a.engines.push(v.to_string()); }
+                }
+                ["ENV", "docker"] => a.session_docker = true,
                 ["CPU", x] => cpu = value(number(x), "%", 1),
                 ["CORES", x] => cores = *x,
                 ["LOAD", x] => load = *x,
@@ -283,43 +347,57 @@ impl Snapshot {
                     ));
                 }
                 ["PROC", ..] => {}
-                ["BOX", e, id, n, status] if valid_container(e, n) && valid_id(id) => {
-                    by_name.entry((*e, *n)).or_insert(a.containers.len());
+                [tag @ ("BOX" | "RUN"), e @ ("docker" | "podman"), fields @ ..] => {
+                    let (id, raw, status) = match (*tag, fields) {
+                        ("BOX", [id, n, state]) => (*id, *n, *state),
+                        ("RUN", [n, state]) => ("", *n, *state),
+                        _ => { a.warn_engine(e, "format"); continue; }
+                    };
+                    let name = inventory_name(raw);
+                    if !valid_container(e, name) {
+                        a.warn_engine(e, "format");
+                        continue;
+                    }
+                    // Missing and short IDs permit display and name-based
+                    // stats, but never actions or process ownership.
+                    let id = if valid_id(id) { id } else { "" };
+                    let status = inventory_state(status);
+                    let key = (*e, !id.is_empty(), if id.is_empty() { name } else { id });
+                    if let Some(&i) = seen.get(&key) {
+                        let old = &mut a.containers[i];
+                        if old.name != name || old.status != status {
+                            old.id.clear();
+                            old.status = "unknown".into();
+                            a.warn_engine(e, "partial");
+                        }
+                        continue;
+                    }
+                    seen.insert(key, a.containers.len());
+                    by_name.entry((*e, name)).or_insert(a.containers.len());
                     a.containers.push(Container {
                         id: id.to_string(),
-                        engine: e.to_string(),
-                        name: n.to_string(),
-                        status: status.to_string(),
-                        usage: "CPU —".into(),
-                        mem: "内存 —".into(),
-                        percent: "—".into(),
-                        vram: "—".into(),
-                    })
-                }
-                ["RUN", e, n, status] if valid_container(e, n) => {
-                    by_name.entry((*e, *n)).or_insert(a.containers.len());
-                    a.containers.push(Container {
-                        id: String::new(),
                         vram: "—".into(),
                         engine: e.to_string(),
-                        name: n.to_string(),
-                        status: status.to_string(),
+                        name: name.to_string(),
+                        status,
                         usage: "CPU —".into(),
                         mem: "内存 —".into(),
                         percent: "—".into(),
                     })
                 }
                 ["CTR", e, n, cpu, mem, percent] => {
-                    if let Some(&index) = by_name.get(&(*e, *n)) {
+                    if let Some(&index) = by_name.get(&(*e, inventory_name(n))) {
                         let c = &mut a.containers[index];
                         c.usage = format!("CPU {}", value(number(cpu), "%", 1));
                         c.mem = format!("内存 {}", mem.split('/').next().unwrap_or("—").trim());
                         c.percent = value(number(percent), "%", 0);
                     }
                 }
+                ["ERR", e] if matches!(e.split_ascii_whitespace().next(), Some("docker" | "podman")) => {
+                    let (engine, kind) = e.split_once(' ').unwrap_or((*e, ""));
+                    a.warn_engine(engine, kind);
+                }
                 ["ERR", e] => a.warnings.push(match *e {
-                    "docker timeout" | "podman timeout" => format!("{} 列表查询超时", e.split_whitespace().next().unwrap()),
-                    "docker stats" | "podman stats" => format!("{e} 未返回资源用量"),
                     "nvidia-smi" => "NVIDIA 指标不可用，请检查驱动与权限".into(),
                     "nvidia-smi timeout" => "NVIDIA 查询超时，本轮跳过后续 NVIDIA 查询".into(),
                     "nvidia-smi processes" => "NVIDIA 进程显存查询失败，归属信息可能不完整".into(),
@@ -332,6 +410,14 @@ impl Snapshot {
             }
         }
         drop(by_name);
+        drop(seen);
+        // Control/exec use a separate non-interactive channel. Do not
+        // transfer identity between two different daemon environments.
+        if a.session_docker {
+            for c in &mut a.containers {
+                if c.engine == "docker" { c.id.clear(); }
+            }
+        }
         // Owner links use snapshot-local indices, so finalize the list first.
         a.containers.sort_by_key(|c| c.status != "running");
         crate::ownership::attach(&mut a, log);
@@ -356,12 +442,31 @@ pub async fn sample_via(host: &str, link: Option<&Link>) -> Result<Snapshot> {
     sample_tracked(host, link, None).await
 }
 pub async fn sample_tracked(host: &str, link: Option<&Link>, tracking: Option<&str>) -> Result<Snapshot> {
-    sample_mode(host, link, tracking, false).await
+    sample_mode(host, link, tracking, SampleMode::Full).await
 }
-async fn sample_mode(host: &str, link: Option<&Link>, tracking: Option<&str>, brief: bool) -> Result<Snapshot> {
+#[derive(Clone, Copy, PartialEq)]
+enum SampleMode {
+    Full,
+    Brief,
+    Inventory,
+}
+impl SampleMode {
+    // route.sh forwards its full script. Set both flags in that script so
+    // neither the transport nor an inherited environment can change them.
+    fn flags(self) -> &'static [u8] {
+        match self {
+            Self::Full => b"FT_BRIEF=0\nFT_INVENTORY=0\n",
+            Self::Brief => b"FT_BRIEF=1\nFT_INVENTORY=0\n",
+            Self::Inventory => b"FT_BRIEF=0\nFT_INVENTORY=1\n",
+        }
+    }
+}
+async fn sample_mode(
+    host: &str, link: Option<&Link>, tracking: Option<&str>, mode: SampleMode,
+) -> Result<Snapshot> {
     #[cfg(windows)]
     if host == "local" {
-        return crate::windows::probe(brief).await;
+        return crate::windows::probe(mode == SampleMode::Brief).await;
     }
     let dest = Endpoint::parse(host)?;
     if let Some(key) = tracking {
@@ -414,8 +519,7 @@ async fn sample_mode(host: &str, link: Option<&Link>, tracking: Option<&str>, br
         if tracking.is_some() {
             input.write_all(include_bytes!("route.sh")).await?;
         }
-        // This assignment travels with the script through each SSH hop.
-        input.write_all(if brief { b"FT_BRIEF=1\n" } else { b"FT_BRIEF=0\n" }).await?;
+        input.write_all(mode.flags()).await?;
         input.write_all(include_bytes!("../probe.sh")).await
     };
     let (sent, result) = tokio::join!(write, child.wait_with_output());
@@ -429,6 +533,7 @@ async fn sample_mode(host: &str, link: Option<&Link>, tracking: Option<&str>, br
     );
     sent?;
     let mut a = Snapshot::parse(&String::from_utf8_lossy(&output.stdout));
+    a.inventory_only = mode == SampleMode::Inventory;
     ensure!(
         !a.node.is_empty(),
         "远端未返回主机信息。请确认可执行 sh -s。{}",
@@ -457,12 +562,25 @@ impl Feed {
         wake: Wake,
         rt: &tokio::runtime::Handle,
     ) -> Self {
+        Self::start_with_priority(host, link, tracking, brief, wake, rt, false)
+    }
+    pub fn start_with_priority(
+        host: String,
+        link: Option<Link>,
+        tracking: Option<String>,
+        brief: bool,
+        wake: Wake,
+        rt: &tokio::runtime::Handle,
+        prioritize: bool,
+    ) -> Self {
         let (tx, rx) = mpsc::channel(1);
         let task = rt.spawn(async move {
             // A tab or SSH route switch drops the old feed immediately.
             // Let rapid changes settle before spawning the first probe.
             time::sleep(Duration::from_millis(100)).await;
             let mut misses = 0u32;
+            let mode = if brief { SampleMode::Brief } else { SampleMode::Full };
+            let mut inventory_first = prioritize && !brief && !(cfg!(windows) && host == "local");
             loop {
                 if let Some(l) = &link {
                     let mut waited = 0;
@@ -479,8 +597,20 @@ impl Feed {
                         waited += 1;
                     }
                 }
+                if inventory_first {
+                    inventory_first = false;
+                    // Best effort only. A failed first look must not delay
+                    // the regular sample through the retry/backoff path.
+                    let first = sample_mode(&host, link.as_ref(), tracking.as_deref(), SampleMode::Inventory);
+                    if let Ok(Ok(list)) = time::timeout(Duration::from_secs(3), first).await
+                        && (!list.containers.is_empty() || !list.engines.is_empty() || list.inventory_failed())
+                        && tx.try_send(list).is_ok()
+                    {
+                        let _ = wake.try_send(());
+                    }
+                }
                 let s =
-                    match time::timeout(Duration::from_secs(20), sample_mode(&host, link.as_ref(), tracking.as_deref(), brief))
+                    match time::timeout(Duration::from_secs(20), sample_mode(&host, link.as_ref(), tracking.as_deref(), mode))
                         .await
                     {
                         Ok(Ok(s)) => s,
@@ -509,6 +639,87 @@ impl Feed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn alternate_socket_never_enables_control_of_a_different_daemon() {
+        let id = "a".repeat(64);
+        let s = Snapshot::parse(&format!("BOX|docker|{id}|one|running\nENV|docker\nBOX|podman|{id}|two|running"));
+        assert!(s.session_docker);
+        assert!(s.containers[0].id.is_empty() && s.containers[0].actions().is_empty());
+        assert!(!s.containers[1].actions().is_empty());
+    }
+    #[test]
+    fn names_and_legacy_status_survive_inventory_and_stats() {
+        let id = "e".repeat(64);
+        let long = "x".repeat(220);
+        let sample = Snapshot::parse(&format!(
+            "ENGINE|docker\nENGINE|podman\n\
+             BOX|docker|{id}|/{long},parent/linked|Running\n\
+             RUN|podman|[\"/train\",\"other\"]|Up About an hour (healthy)\n\
+             RUN|podman|[dev alias]|Up 5 minutes (Paused)\n\
+             RUN|docker|old|Exited (0) 5 hours ago\n\
+             RUN|docker|new|Created\n\
+             CTR|docker|/{long}|250%|2GiB / 5GiB|40%\n\
+             CTR|podman|[train]|123%|1GiB / 4GiB|25%"
+        ));
+        assert_eq!(sample.running_containers(), 2);
+        let list = &sample.containers;
+        assert_eq!(list.len(), 5);
+        assert_eq!(list[0].name, long);
+        assert_eq!(list[0].usage, "CPU 250.0%");
+        assert_eq!(list[0].id, id);
+        assert_eq!(list[1].name, "train");
+        assert_eq!(list[1].percent, "25%");
+        assert_eq!(list[2].name, "dev");
+        assert_eq!(list[2].status, "paused");
+        assert_eq!(list[3].status, "exited");
+        assert_eq!(list[4].status, "created");
+        assert!(!sample.inventory_failed());
+    }
+    #[test]
+    fn incomplete_ids_are_visible_but_cannot_receive_actions_or_memory() {
+        let id = "b".repeat(64);
+        let s = Snapshot::parse(&format!(
+            "ENGINE|docker\nBOX|docker|bbbbbbbbbbbb|serve|running\n\
+             BOX|docker||compile|exited\nRUN|docker|/serve|Up 1 hour\n\
+             GPU|0|GPU-0|H100|88|1024|8192|240|300|60\n\
+             PROC|GPU-0|7|1024|{id}|task|0|smi"
+        ));
+        assert_eq!(s.containers.len(), 2);
+        assert_eq!(s.running_containers(), 1);
+        assert!(s.containers.iter().all(|c| c.id.is_empty() && c.actions().is_empty() && c.vram == "—"));
+        assert_eq!(s.devices[0].owners[0].container, None);
+    }
+    #[test]
+    fn malformed_names_and_conflicting_rows_do_not_enable_actions() {
+        let id = "3".repeat(64);
+        let s = Snapshot::parse(&format!(
+            "BOX|docker|{id}|train|running\nBOX|docker|{id}|/train|running\n\
+             BOX|docker|{id}|replaced|running\nBOX|docker|{id}|unsafe;name|running\n\
+             RUN|docker|--help|running\nRUN|podman|[invalid|running"
+        ));
+        assert_eq!(s.containers.len(), 1);
+        assert!(s.containers[0].id.is_empty());
+        assert!(s.containers[0].actions().is_empty());
+        assert!(s.inventory_failed());
+    }
+    #[test]
+    fn inventory_errors_exclude_usage_or_driver_failures() {
+        for engine in ["docker", "podman"] {
+            for (kind, label) in [
+                ("denied", "权限"), ("offline", "连接"), ("format", "解析"),
+                ("partial", "不完整"), ("timeout", "超时"),
+            ] {
+                let sample = Snapshot::parse(&format!(
+                    "ERR|{engine} {kind}\nERR|{engine} stats\nERR|nvidia-smi timeout"
+                ));
+                let issues = sample.inventory_errors().collect::<Vec<_>>();
+                assert_eq!(issues.len(), 1);
+                assert!(issues[0].starts_with(engine) && issues[0].contains(label));
+            }
+        }
+        let sample = Snapshot::parse("ERR|docker stats\nERR|podman stats\nERR|nvidia-smi");
+        assert!(!sample.inventory_failed());
+    }
     #[test]
     fn stats_are_scoped_by_engine_and_preserve_first_match() {
         let id = "a".repeat(64);
@@ -587,6 +798,23 @@ mod tests {
     fn local_probe() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let s = rt.block_on(sample("local")).unwrap();
+        assert!(!s.inventory_only);
         assert!(!s.ram.is_empty());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn tracked_inventory_skips_full_metrics() {
+        let scope = tempfile::Builder::new()
+            .prefix("ft-hop.")
+            .rand_bytes(20)
+            .tempdir_in("/tmp")
+            .unwrap();
+        let key = scope.path().file_name().unwrap().to_str().unwrap().strip_prefix("ft-hop.").unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let s = rt.block_on(sample_mode("local", None, Some(key), SampleMode::Inventory)).unwrap();
+        assert!(s.inventory_only);
+        assert!(!s.node.is_empty());
+        assert_eq!(s.cpu, "—");
+        assert!(s.ram.is_empty() && s.devices.is_empty());
     }
 }

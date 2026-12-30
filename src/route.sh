@@ -22,4 +22,12 @@ if [ -d "$scope" ] && [ ! -L "$scope" ] && [ -O "$scope" ] &&
   exit 72
  fi
 fi
+# Only the leaf can contribute a socket. Read one data line, never shell code.
+# Pass it as a positional parameter, outside the environment of other collectors.
 set --
+hint=$scope/docker
+if [ -d "$scope" ] && [ ! -L "$scope" ] && [ -O "$scope" ] &&
+   [ -f "$hint" ] && [ ! -L "$hint" ] && [ -O "$hint" ] &&
+   { IFS= read -r path && ! IFS= read -r extra && [ -z "$extra" ]; } <"$hint"; then
+ set -- --ft-docker "$path"
+fi

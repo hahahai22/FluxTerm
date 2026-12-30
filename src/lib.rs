@@ -163,6 +163,12 @@ impl Session {
         } else {
             None
         };
+        // Match probe.sh and control.sh in GUI and non-login SSH sessions.
+        // Keep this script static and single-quote free for the remote shell.
+        #[cfg(unix)]
+        const CONTAINER_SHELL: &str = r#"export PATH="${PATH:+$PATH:}/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/snap/bin:/Applications/Docker.app/Contents/Resources/bin:/opt/podman/bin"
+if [ -n "${HOME:-}" ]; then PATH="$PATH:$HOME/.local/bin:$HOME/bin:$HOME/.docker/bin:$HOME/.rd/bin:$HOME/.orbstack/bin"; fi
+exec "$@""#;
         #[cfg(unix)]
         let link = if host == "local" {
             None
@@ -178,11 +184,19 @@ impl Session {
         let link: Option<Link> = { let _ = shared; None };
         let scope = tracking::scope(host, target.is_some())?;
         let mut cmd = if let ("local", Some((engine, args))) = (host, exec) {
+            #[cfg(unix)]
+            let mut c = {
+                let mut c = CommandBuilder::new("/bin/sh");
+                c.args(["-c", CONTAINER_SHELL, "ft", engine]);
+                c
+            };
+            #[cfg(windows)]
             let program = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
                 .iter()
                 .map(|base| std::path::Path::new(base).join(engine))
                 .find(|p| p.is_file())
                 .unwrap_or_else(|| std::path::PathBuf::from(engine));
+            #[cfg(windows)]
             let mut c = CommandBuilder::new(program);
             c.args(args);
             c
@@ -233,6 +247,10 @@ impl Session {
                 c.arg(format!("sh -c '{script}' ft {id} '{script}'"));
             }
             if let Some((engine, args)) = exec {
+                // OpenSSH joins these arguments. Only the validated engine,
+                // target and fixed flags above may follow the quoted script.
+                #[cfg(unix)]
+                c.arg(format!("sh -c '{CONTAINER_SHELL}' ft"));
                 c.arg(engine);
                 c.args(args);
             }
@@ -391,9 +409,20 @@ impl Session {
         let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
         self.send(&paste_text(s, bracketed));
     }
-    pub fn scroll(&mut self, delta: i32) {
-        self.force = true;
-        self.term.lock().scroll_display(Scroll::Delta(delta))
+    /// Return whether scrolling actually moved the viewport.
+    pub fn scroll(&mut self, delta: i32) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let mut term = self.term.lock();
+        let before = term.grid().display_offset();
+        if (delta < 0 && before == 0) || (delta > 0 && before == term.grid().history_size()) {
+            return false;
+        }
+        term.scroll_display(Scroll::Delta(delta));
+        let moved = term.grid().display_offset() != before;
+        self.force |= moved;
+        moved
     }
     pub fn app_cursor(&self) -> bool {
         self.term.lock().mode().contains(TermMode::APP_CURSOR)
@@ -970,6 +999,29 @@ mod tests {
 #[cfg(all(test, unix))]
 mod performance {
     use super::*;
+    #[test]
+    fn scroll_boundaries_skip_full_paint_and_preserve_pending_damage() {
+        let (wake, _) = tokio::sync::mpsc::channel(1);
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", "read line"]);
+        let mut p = Session::spawn("scroll", cmd, wake, None, None).unwrap();
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut *p.term.lock(), "line\r\n".repeat(100).as_bytes());
+        p.changed_rows(true);
+        assert!(!p.scroll(0));
+        assert!(!p.scroll(-3));
+        assert!(p.changed_rows(false).is_empty());
+        assert!(p.scroll(500));
+        assert!(!p.scroll(1));
+        assert_eq!(p.changed_rows(false).len(), p.height());
+        assert!(!p.scroll(1));
+        assert!(p.changed_rows(false).is_empty());
+        assert!(p.scroll(-500));
+        assert_eq!(p.changed_rows(false).len(), p.height());
+        assert!(!p.scroll(-1));
+        assert!(p.changed_rows(false).is_empty());
+        p.send("done\r");
+    }
     #[test]
     fn hidden_output_coalesces_until_paint_without_losing_eof() {
         let (wake, _) = tokio::sync::mpsc::channel(1);

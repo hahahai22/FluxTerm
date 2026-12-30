@@ -2,6 +2,37 @@
 # argument. Keep it free of single quotes. Only the interactive ssh function
 # calls the client branch. No prompt matching, rc-file edits or key capture.
 signal_change() { printf "\033]777;fluxterm-route\007"; }
+if [ "$1" = sync-docker ]; then
+ # Run in a separate sh so the interactive shell keeps its environment and umask.
+ dir=${0%/*}
+ key=${dir#/tmp/ft-hop.}
+ case "$key" in ""|*[!a-zA-Z0-9]*) exit 1;; esac
+ [ "$dir" = "/tmp/ft-hop.$key" ] && [ -d "$dir" ] && [ ! -L "$dir" ] && [ -O "$dir" ] || exit 1
+ file=$dir/docker
+ [ ! -L "$file" ] && { [ ! -e "$file" ] || { [ -f "$file" ] && [ -O "$file" ]; }; } || exit 1
+ export LC_ALL=C
+ value=
+ # A named context takes precedence over DOCKER_HOST. Never guess its endpoint.
+ case "${DOCKER_HOST:-}" in
+  unix:///*)
+   socket=${DOCKER_HOST#unix://}
+   case "$socket" in
+    //*|*/../*|*/./*|*[!a-zA-Z0-9_./+-]*) ;;
+    *) if [ -z "${DOCKER_CONTEXT:-}" ] && [ -S "$socket" ]; then value=$socket; fi;;
+   esac;;
+ esac
+ if [ -z "$value" ]; then
+  [ -f "$file" ] || exit 0
+  rm -f "$file" || exit 1
+ else
+  if [ -f "$file" ] && IFS= read -r old <"$file" && [ "$old" = "$value" ]; then exit 0; fi
+  umask 077
+  next=$(mktemp "$dir/docker.XXXXXXXX") || exit 1
+  printf "%s\n" "$value" >"$next" && mv -f "$next" "$file" || { rm -f "$next"; exit 1; }
+ fi
+ signal_change
+ exit 0
+fi
 plain() { exec ssh "$@"; }
 destination() {
  while [ "$#" -gt 0 ]; do
@@ -56,6 +87,7 @@ fallback() { exec "$shell" -l; }
 case "$1" in ""|*[!a-zA-Z0-9]*) fallback;; esac
 mkdir -m 700 "$dir" || fallback
 cleanup_root() {
+ rm -f "$dir/docker" "$dir"/docker.????????
  rm -f "$dir/hook" "$dir/bashrc" "$dir/rc" "$dir/.zshenv" "$dir/.zprofile" "$dir/.zshrc" "$dir/.zlogin" "$dir/active"
  rmdir "$dir" 2>/dev/null || :
 }
@@ -68,6 +100,10 @@ cat > "$dir/rc" <<\RC
 if ! alias ssh >/dev/null 2>&1 && ! typeset -f ssh >/dev/null 2>&1; then
  eval "ssh() { command sh \"\$FT_HOP_DIR/hook\" client \"\$@\"; }"
 fi
+if ! alias ft_sync_docker >/dev/null 2>&1 && ! typeset -f ft_sync_docker >/dev/null 2>&1; then
+ function ft_sync_docker { command sh "$FT_HOP_DIR/hook" sync-docker; }
+fi
+if [ -n "${DOCKER_HOST:-}" ]; then command sh "$FT_HOP_DIR/hook" sync-docker || :; fi
 RC
 # The root session already starts a feed. Only nested SSH needs a wakeup.
 [ "${#1}" -eq 20 ] || signal_change

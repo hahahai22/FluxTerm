@@ -43,6 +43,9 @@ jobs:
           sed -i 's|^export SHELL=/bin/bash|export SHELL=/bin/zsh|' .github/packaging/window.sh
           sed -i '/^      win=$(xdotool getactivewindow)/a\      source .github/packaging/hops.sh' .github/packaging/window.sh
           bash .github/packaging/demo.sh
+          test -s /tmp/Inventory.png
+          test -s /tmp/Filtered.png
+          test -s /tmp/RemoteBoxes.png
           test -s /tmp/Reset.png
       - uses: actions/upload-artifact@v4
         if: always()
@@ -52,6 +55,7 @@ jobs:
             /tmp/Aliases.png
             /tmp/Completed.png
             /tmp/Direct.png
+            /tmp/RemoteBoxes.png
             /tmp/Narrow.png
             /tmp/Restored.png
             /tmp/Wide.png
@@ -69,9 +73,37 @@ jobs:
             /tmp/Reset.png
             /tmp/TwoCards.png
             /tmp/AllCards.png
+            /tmp/Inventory.png
+            /tmp/Filtered.png
             /tmp/MetersLight.png
             /tmp/Machine.png
             /tmp/CardScope.png
             /tmp/CardDetail.png
             /tmp/Container.png
             /tmp/view.png
+
+  mac-preview:
+    if: github.event_name == 'push' && contains(github.event.head_commit.message, '[mac-preview]')
+    runs-on: macos-15
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test and package both Mac architectures
+        run: |
+          rustup toolchain install 1.91.1 --profile minimal
+          rustup override set 1.91.1
+          bash build-mac.command
+          cd dist
+          name="FluxTerm-preview-${GITHUB_SHA:0:7}-macos-universal.dmg"
+          mv "FluxTerm-$(cat ../.github/release-version).dmg" "$name"
+          shasum -a 256 "$name" > "$name.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Mac-Preview
+          path: |
+            dist/*.dmg
+            dist/*.dmg.sha256
+          if-no-files-found: error
+          compression-level: 0

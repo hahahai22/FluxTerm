@@ -6,6 +6,7 @@ const MONO: &str = "Consolas";
 #[cfg(target_os = "linux")]
 const MONO: &str = "DejaVu Sans Mono";
 mod containers;
+mod inventory;
 mod placements;
 mod actions;
 mod hosts;
@@ -205,7 +206,6 @@ struct Desk {
     ime: ime::Composition,
     font_size: u8,
     anchor: (f32, f32),
-    wheel: f32,
     active: usize,
     peer: Option<usize>,
     focus: FocusHandle,
@@ -308,7 +308,6 @@ impl Desk {
             self.pending = None;
             self.ime.clear();
             self.error.clear();
-            self.wheel = 0.;
             self.reset_target();
             self.refresh(next);
         }
@@ -324,6 +323,7 @@ impl Desk {
                     self.tab_data[i].control.reset();
                     self.tab_data[i].rows.clear();
                     self.tab_data[i].ready = false;
+                    self.tab_data[i].wheel = 0.;
                     self.tab_data[i].followed = None;
                     self.reset_target();
                     self.error.clear()
@@ -348,7 +348,6 @@ impl Desk {
             self.ime.clear();
             self.entry = None;
             self.error.clear();
-            self.wheel = 0.;
             self.reset_target();
             self.refresh(i)
         }
@@ -364,6 +363,7 @@ impl Desk {
         self.clear_sample();
     }
     fn set_brief(&mut self, brief: bool, cx: &mut Context<Self>) {
+        if brief { self.tab_data[self.active].boxes = false; }
         self.layout.brief = brief;
         self.layout.hidden = false;
         self.clear_sample();
@@ -373,6 +373,7 @@ impl Desk {
     fn clear_sample(&mut self) {
         // Only the sample shape changes. Keep the target revision and
         // results of container commands that are still running.
+        self.end_inventory_edit();
         self.stats = None;
         self.pending = None;
         self.manage = None;
@@ -383,13 +384,15 @@ impl Desk {
     fn refresh(&mut self, i: usize) {
         self.feed = None;
         if self.visible && !self.paused && !self.layout.hidden && !self.panes[i].ended {
-            self.feed = Some(Feed::start(
+            let boxes = self.tab_data[i].boxes && !self.layout.brief;
+            self.feed = Some(Feed::start_with_priority(
                 self.panes[i].host.clone(),
                 self.panes[i].link.clone(),
                 self.panes[i].tracking().map(str::to_owned),
-                self.layout.compact(),
+                self.layout.compact() && !boxes,
                 self.wake.clone(),
                 &self.rt,
+                boxes && self.stats.as_ref().is_none_or(|a| a.containers.is_empty() || !a.error.is_empty()),
             ));
         }
     }
@@ -464,6 +467,15 @@ impl Desk {
             }
         }
     }
+    fn scroll_pane(&mut self, i: usize, lines: i32, cx: &mut Context<Self>) {
+        let moved = self.panes[i].scroll(lines);
+        if lines != 0 && !moved {
+            self.tab_data[i].wheel = 0.;
+        }
+        if self.hover_line.take().is_some() || moved {
+            cx.notify();
+        }
+    }
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         let key = k.key.as_str();
@@ -526,6 +538,10 @@ impl Desk {
             return;
         }
         cx.stop_propagation();
+        if !shortcut && m.shift && self.entry.is_none() && matches!(key, "pageup" | "pagedown") {
+            self.scroll_pane(self.active, if key == "pageup" { 16 } else { -16 }, cx);
+            return;
+        }
         if shortcut || m.shift || self.entry.is_some() {
             cx.notify()
         }
@@ -553,6 +569,11 @@ impl Desk {
         }
         if self.overlay == Overlay::Insert && key == "enter" {
             self.insert_preview(cx); return;
+        }
+        if self.overlay == Overlay::Boxes && matches!(key, "enter" | "escape") {
+            if key == "escape" { self.filter_containers(String::new()); }
+            self.close_dialog(cx);
+            return;
         }
         if let Some(mut s) = self.entry.take() {
             self.error.clear();
@@ -626,6 +647,7 @@ impl Desk {
             match key {
                 "n" => self.add("local", false),
                 "b" => self.toggle_side(cx),
+                "g" => self.show_inventory(!self.browsing(), cx),
                 "p" => {
                     self.paused = !self.paused;
                     self.refresh(i)
@@ -672,10 +694,6 @@ impl Desk {
             return;
         }
         let p = &mut self.panes[i];
-        if m.shift && matches!(key, "pageup" | "pagedown") {
-            p.scroll(if key == "pageup" { 16 } else { -16 });
-            return;
-        }
         let v = if m.control && (key.len() == 1 || key == "space") {
             ctrl_char(key).map(|c| c.to_string()).unwrap_or_else(|| key.to_string())
         } else {
@@ -825,7 +843,7 @@ impl Render for Desk {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                        if s.overlay == Overlay::Find { s.close_dialog(cx); }
+                        if matches!(s.overlay, Overlay::Find | Overlay::Boxes) { s.close_dialog(cx); }
                         s.hover_line = None;
                         s.select(i);
                         s.panes[i].select_click(
@@ -839,6 +857,7 @@ impl Render for Desk {
                     }),
                 )
                 .on_mouse_down(MouseButton::Right, cx.listener(move|s,e:&MouseDownEvent,_,cx|{
+                    s.end_inventory_edit();
                     s.select(i);
                     s.hover_line = Some(((f32::from(e.position.y)-top)/line_h) as usize);
                     cx.notify()
@@ -861,15 +880,9 @@ impl Render for Desk {
                     }
                 }))
                 .on_scroll_wheel(cx.listener(move |s, e: &ScrollWheelEvent, _, cx| {
-                    s.hover_line = None;
                     let dy = f32::from(e.delta.pixel_delta(px(line_h)).y);
-                    s.wheel += dy / line_h;
-                    let lines = s.wheel.trunc() as i32;
-                    if lines != 0 {
-                        s.wheel -= lines as f32;
-                        s.panes[i].scroll(lines);
-                        cx.notify()
-                    }
+                    let lines = s.tab_data[i].wheel_lines(dy / line_h);
+                    s.scroll_pane(i, lines, cx);
                 }));
             let cache = &mut self.tab_data[i].rows;
             let reset = cache.len() != p.height();
@@ -901,7 +914,11 @@ impl Render for Desk {
         let panel = 480f32.min(width - 24.);
         let x = (width - panel) / 2.;
         let limit = ((panel - 74.) / 7.84) as usize;
-        let addr = self.entry.as_ref().map(|s| {
+        if self.overlay == Overlay::Boxes {
+            let w = if side > 0. { side } else { 320. };
+            self.anchor = (width - w + 26. + (self.entry.as_ref().map_or(0, |q| q.chars().count()) as f32 * 7.6).min(w - 80.), 151.);
+        }
+        let addr = self.entry.as_ref().filter(|_| self.overlay != Overlay::Boxes).map(|s| {
             if self.overlay == Overlay::Insert { return self.insert_text(limit); }
             s.chars()
                 .skip(s.chars().count().saturating_sub(limit))
@@ -926,6 +943,7 @@ impl Render for Desk {
             "Enter 保存    Esc 取消    清空恢复默认".to_string()
         } else if self.entry.is_some() {
             match self.overlay {
+                Overlay::Boxes => "容器搜索    Enter 保留筛选并返回终端    Esc 清空",
                 Overlay::Quick => "快速操作    ↑ ↓ 选择    Enter 确认    Esc 取消",
                 Overlay::Find => "查找    Enter 下一处    Shift Enter 上一处    Esc 退出",
                 Overlay::Insert => "填入前请检查内容，按 Esc 取消",
@@ -954,7 +972,9 @@ impl Render for Desk {
             .bg(rgb(ui().bar)).px_3().flex().gap_3().items_center()
             .text_color(rgb(ui().muted)).text_size(px(12.));
         if compact && self.layout.narrow {
-            footer = footer.child(small("监控").flex_none().text_color(rgb(ui().accent)));
+            footer = footer.child(div().id("narrow-boxes").flex_none().cursor_pointer()
+                .text_color(rgb(ui().accent)).child(if self.browsing() { "关闭" } else { "容器" })
+                .on_click(cx.listener(|s,_,_,cx| s.show_inventory(!s.browsing(), cx))));
         } else if compact {
             footer = footer.child(div().id("expand-brief").cursor_pointer().flex_none()
                 .text_color(rgb(ui().accent)).child("监控 ↗")
@@ -1005,7 +1025,12 @@ impl Render for Desk {
                     else { s.resizing=true; }
                 })));
         }
+        if self.layout.narrow && self.browsing() {
+            root = root.child(div().absolute().top(px(52.)).bottom(px(32.)).right(px(0.))
+                .w(px(320.)).flex().occlude().child(self.sidebar(320., cx)));
+        }
         if let Some(y) = self.hover_line && y < active.height() && self.entry.is_none()
+            && !(self.layout.narrow && self.browsing())
             && self.menu.is_none() && self.pending.is_none() && self.editor.is_none() && !self.resizing
             && let Some((text,_)) = self.tab_data[self.active].rows.get(y)
             && !text.is_empty() && pw > 230. {
@@ -1297,6 +1322,7 @@ fn main() {
                                             s.revision = s.revision.wrapping_add(1);
                                             s.pending = None;
                                             s.manage = None;
+                                            s.end_inventory_edit();
                                             s.expanded_cards.clear();
                                         }
                                         if !info.error.is_empty() {
@@ -1312,6 +1338,7 @@ fn main() {
                                             let pinned = pane.target.as_ref().zip(pane.container_id.as_deref())
                                                 .map(|((engine, _), id)| (engine.as_str(), id));
                                             s.expanded_cards.sync(&info, pinned);
+                                            if s.browsing() { s.expanded_cards.browser.rebuild(&info); }
                                             s.stats = Some(info);
                                         }
                                         dirty = true
@@ -1341,7 +1368,6 @@ fn main() {
                         ime: Default::default(),
                         font_size: 13,
                         anchor: (10., 58.),
-                        wheel: 0.,
                         active: 0,
                         peer: None,
                         focus,

@@ -1,18 +1,41 @@
 #!/bin/sh
-export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/nvidia/bin:/usr/local/cuda/bin:/opt/rocm/bin:/opt/hyhal/bin:/opt/dtk/bin:/usr/local/Ascend/driver/tools:/usr/local/Ascend/driver/tools/npu-smi:/usr/local/neuware/bin:/usr/local/xpu/bin"
-if [ -n "${HOME:-}" ]; then PATH="$PATH:$HOME/.local/bin:$HOME/bin:$HOME/.docker/bin"; fi
+export PATH="${PATH:+$PATH:}/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/snap/bin:/Applications/Docker.app/Contents/Resources/bin:/opt/podman/bin"
+if [ -n "${HOME:-}" ]; then PATH="$PATH:$HOME/.local/bin:$HOME/bin:$HOME/.docker/bin:$HOME/.rd/bin:$HOME/.orbstack/bin"; fi
+PATH="$PATH:/usr/local/nvidia/bin:/usr/local/cuda/bin:/opt/rocm/bin:/opt/hyhal/bin:/opt/dtk/bin:/usr/local/Ascend/driver/tools:/usr/local/Ascend/driver/tools/npu-smi:/usr/local/neuware/bin:/usr/local/xpu/bin"
 export LC_ALL=C
 brief=${FT_BRIEF:-0}
+inventory=${FT_INVENTORY:-0}
+budget=12
+if [ "$inventory" = 1 ]; then budget=2; fi
+deadline=$(( $(date +%s) + budget ))
 limited() {
  # Bound the entire chain even when several vendor CLIs are installed.
+ left=$((deadline - $(date +%s)))
+ if [ "$left" -le 0 ]; then echo "$1: budget exhausted" >&2; return 124; fi
+ [ "$left" -le 5 ] || left=5
  if command -v timeout >/dev/null; then
-  left=$((deadline - $(date +%s)))
-  if [ "$left" -le 0 ]; then echo "$1: budget exhausted" >&2; return 124; fi
-  [ "$left" -le 5 ] || left=5
-  timeout -k 1 "$left" "$@" </dev/null
+  if [ "$inventory" = 1 ]; then timeout -s KILL "$left" "$@" </dev/null
+  else timeout -k 1 "$left" "$@" </dev/null; fi
+ elif [ "$inventory" = 1 ]; then
+  # macOS has no stock timeout. Stop only this read-only CLI, so a stalled
+  # engine cannot suppress the other engine's results on the first refresh.
+  "$@" </dev/null &
+  cli=$!
+  (
+   trap 'kill "$timer" 2>/dev/null; wait "$timer"; exit 0' TERM
+   sleep "$left" &
+   timer=$!
+   wait "$timer"
+   kill -KILL "$cli"
+  ) </dev/null >/dev/null 2>&1 3>&- 4>&- &
+  watcher=$!
+  result=0
+  wait "$cli" || result=$?
+  kill "$watcher" 2>/dev/null || :
+  wait "$watcher" 2>/dev/null || :
+  return "$result"
  else "$@" </dev/null; fi
 }
-deadline=$(( $(date +%s) + 12 ))
 echo "NODE|$(hostname 2>/dev/null || uname -n)"
 host_metrics(){
 if [ -r /proc/stat ]; then
@@ -239,27 +262,72 @@ devices | awk -v brief="$brief" -F "[|]" '
  }
  {print}'
 }
+# FD 4 carries only ps rows. Never parse diagnostics as inventory or forward
+# raw socket addresses, context paths and connection errors to the terminal.
+list_containers(){
+ code=0
+ message=$(limited "$engine" ps -a "$@" 2>&1 >&4) || code=$?
+ case "$code" in
+  0) kind=ok;;
+  124|137) kind=timeout;;
+  *) case "$message" in
+   *[Pp]ermission*denied*|*[Aa]ccess*denied*|*[Oo]peration*not*permitted*|*EACCES*) kind=denied;;
+   *[Cc]annot*connect*|*[Cc]onnection*refused*|*[Dd]aemon*running*|*connect:*|*dial*unix*|*[Ss]ocket*not*found*) kind=offline;;
+   *[Tt]emplate*|*[Ff]ormat*|*[Ff]ield*|*'.State'*|*'--no-trunc'*) kind=format;;
+   *) kind=failed;;
+  esac;;
+ esac
+ printf '#%s' "$kind"
+}
 containers(){
  engine=$1
- command -v "$engine" >/dev/null || return 0
- if list=$(limited "$engine" ps -a --no-trunc --format '{{.ID}}|{{.Names}}|{{.State}}'); then
-  echo "ENGINE|$engine"
-  [ -n "$list" ] || return 0
-  printf '%s\n' "$list" | awk -v e="$engine" -F '|' '
-   NF==3{state=tolower($3); if(state=="running")running=1; print "BOX|"e"|"$1"|"$2"|"state}
-   END{exit !running}' || return 0
-  [ "$brief" != 1 ] || return 0
-  if [ "$engine" = docker ];then fmt='{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}|{{.MemPerc}}'
-  else fmt='{{.Name}}|{{.CPU}}|{{.MemUsage}}|{{.MemPerc}}';fi
-  if stats=$(limited "$engine" stats --no-stream --format "$fmt"); then
-   printf '%s\n' "$stats" | awk -v e="$engine" 'NF{print "CTR|"e"|"$0}'
-  else echo "ERR|$engine stats"; fi
- else
-  case $? in
-   124|137) echo "ERR|$engine timeout";;
-   *) echo "ERR|$engine";;
-  esac
+ readonly_rows=0
+ reply=$(list_containers --no-trunc --format '{{.ID}}|{{.Names}}|{{.State}}' 4>&1)
+ if [ "$reply" = '#format' ]; then
+  # Older releases expose a display status only. Do not enable controls
+  # or infer process ownership from a short ID or a display-only state.
+  readonly_rows=1
+  reply=$(list_containers --format '{{.ID}}|{{.Names}}|{{.Status}}' 4>&1)
  fi
+ kind=${reply##*#}
+ rows=${reply%#*}
+ # A stalled writer may have emitted half a line. Keep completed rows only.
+ if [ "$kind" != ok ]; then
+  newline='
+'
+  case "$rows" in *"$newline"*) rows=${rows%"$newline"*};; *) rows=;; esac
+ fi
+ if [ -z "$rows" ]; then
+  case "$kind" in
+   ok) echo "ENGINE|$engine";;
+   failed) echo "ERR|$engine";;
+   *) echo "ERR|$engine $kind";;
+  esac
+  return 0
+ fi
+ printf '%s\n' "$rows" | awk -v e="$engine" -v result="$kind" -v legacy="$readonly_rows" -F '[|]' '
+  NF==0 {next}
+  NF!=3 || $2=="" || $3=="" {bad=1;next}
+  {
+   state=tolower($3); sub(/\r$/, "", state)
+   if(!seen){seen=1;print "ENGINE|"e}
+   if(legacy || length($1)!=64 || $1!~/^[0-9a-f]+$/)print "RUN|"e"|"$2"|"state
+   else print "BOX|"e"|"$1"|"$2"|"state
+   if(state=="running" || state~/^up( |$)/)running=1
+  }
+  END{
+   if(result=="failed")print "ERR|"e" partial"
+   else if(result!="ok")print "ERR|"e" "result
+   else if(!seen)print "ERR|"e" format"
+   else if(bad)print "ERR|"e" partial"
+   exit !(result=="ok" && running)
+  }' || return 0
+ [ "$brief" != 1 ] && [ "$inventory" != 1 ] || return 0
+ if [ "$engine" = docker ];then fmt='{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}|{{.MemPerc}}'
+ else fmt='{{.Name}}|{{.CPU}}|{{.MemUsage}}|{{.MemPerc}}';fi
+ if stats=$(limited "$engine" stats --no-stream --format "$fmt" 2>/dev/null); then
+  printf '%s\n' "$stats" | awk -v e="$engine" -F '[|]' 'NF==4{print "CTR|"e"|"$0}'
+ else echo "ERR|$engine stats"; fi
 }
 # Each substitution buffers just one small result in its own pipe. The
 # remaining collectors stream to fd 3, keeping each table contiguous without
@@ -273,10 +341,26 @@ parallel(){
  )
  [ -z "$result" ] || printf '%s\n' "$result"
 }
-docker_metrics(){ containers docker; }
+docker_metrics(){
+ # Revalidate on every sample: the socket can disappear after shell startup.
+ # This collector runs in its own subshell. Keep Podman and drivers unchanged.
+ case "$ft_socket" in
+  //*|*/../*|*/./*|*[!a-zA-Z0-9_./+-]*) ;;
+  /*)
+   if [ -S "$ft_socket" ] &&
+      { [ "${DOCKER_HOST:-}" != "unix://$ft_socket" ] || [ -n "${DOCKER_CONTEXT:-}" ]; }; then
+    export DOCKER_HOST="unix://$ft_socket"
+    unset DOCKER_CONTEXT
+    echo 'ENV|docker'
+   fi;;
+ esac
+ containers docker
+}
 podman_metrics(){ containers podman; }
-set -- cards
+ft_socket=
+if [ "${1:-}" = --ft-docker ]; then ft_socket=${2:-}; fi
+if [ "$inventory" = 1 ]; then set -- :; else set -- cards; fi
 if command -v docker >/dev/null; then set -- parallel docker_metrics "$@"; fi
 if command -v podman >/dev/null; then set -- parallel podman_metrics "$@"; fi
-parallel host_metrics "$@" 3>&1
+if [ "$inventory" = 1 ]; then "$@" 3>&1; else parallel host_metrics "$@" 3>&1; fi
 exit 0

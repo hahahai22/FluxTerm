@@ -8,11 +8,12 @@ pub(super) enum Overlay {
     Quick,
     Find,
     Insert,
+    Boxes,
 }
 #[derive(Clone)]
 enum Action {
     Local, Ssh, Connect(String), Tab(usize), Rename, Find, Split, Join, Peer,
-    Brief, Hide, Pause, Retry, Theme, Copy,
+    Boxes, Brief, Hide, Pause, Retry, Theme, Copy,
 }
 struct Choice(String, String, Action);
 
@@ -47,6 +48,10 @@ impl Desk {
     pub(super) fn edit_changed(&mut self, cx: &mut Context<Self>) {
         self.choice = 0;
         if self.overlay == Overlay::Find { self.find_step(0, cx); }
+        if self.overlay == Overlay::Boxes {
+            self.filter_containers(self.entry.clone().unwrap_or_default());
+            cx.notify();
+        }
         if self.overlay == Overlay::Plain && self.rename.is_none() { self.filter_hosts(); }
     }
     pub(super) fn line_action(&mut self, row: usize, insert: bool, cx: &mut Context<Self>) {
@@ -119,6 +124,7 @@ impl Desk {
         if !self.layout.narrow {
             push(if self.layout.brief {"展开监控"} else {"精简监控"}, "布局", Brief);
         }
+        push("查看当前主机容器", &key("G"), Boxes);
         push("主题与字号", &key("Y"), Theme);
         push(self.layout.toggle_label(), &key("B"), Hide);
         push(if self.paused {"继续采集"} else {"暂停采集"}, &key("P"), Pause);
@@ -150,6 +156,7 @@ impl Desk {
             Join => self.peer = None,
             Peer => if let Some(i) = self.peer { self.select(i) },
             Theme => self.open_theme(cx),
+            Boxes => self.show_inventory(true, cx),
             Brief => self.set_brief(!self.layout.brief, cx),
             Hide => self.toggle_side(cx),
             Pause => { self.paused = !self.paused; self.refresh(self.active) }

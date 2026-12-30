@@ -4,16 +4,31 @@ xdotool windowsize "$win" 1240 950
 xdotool windowmove "$win" 100 14
 sleep 1
 import -window root /tmp/AllCards.png
-xdotool mousemove --window "$win" 940 339 click 1
+# Inspect all containers, then narrow the list to the second workload.
+xdotool mousemove --window "$win" 1133 117 click 1
+xdotool mousemove 25 25
+sleep .7
+import -window root /tmp/Inventory.png
+xdotool mousemove --window "$win" 1130 160 click 1
+xdotool mousemove 25 25
+sleep .3
+xdotool type --delay 80 aux
+sleep .7
+import -window root /tmp/Filtered.png
+xdotool key Escape
+sleep .3
+xdotool mousemove --window "$win" 970 117 click 1
+sleep .7
+xdotool mousemove --window "$win" 940 371 click 1
 xdotool mousemove 25 25
 sleep .7
 import -window root /tmp/Machine.png
-xdotool mousemove --window "$win" 990 568 click 1
+xdotool mousemove --window "$win" 990 600 click 1
 xdotool mousemove 25 25
 sleep .7
 import -window root /tmp/CardScope.png
 # Open the second card from the container's per-device usage.
-xdotool mousemove --window "$win" 1072 654 click 1
+xdotool mousemove --window "$win" 1072 686 click 1
 xdotool mousemove 25 25
 sleep .8
 import -window root /tmp/CardDetail.png
@@ -44,14 +59,20 @@ check_title compute
 type_line 'clear; hostname; docker top fluxterm-demo -eo pid,comm'
 sleep 2
 import -window root /tmp/Direct.png
+# Toggle the same inspector over SSH and restore the overview before drilling in.
+xdotool key ctrl+shift+g
+sleep .7
+import -window root /tmp/RemoteBoxes.png
+xdotool key ctrl+shift+g
+sleep .7
 # Enter the multi-card owner from a direct SSH session and inspect its PID 1.
 xdotool windowsize "$win" 1240 950
 xdotool windowmove "$win" 100 14
 sleep 1
-xdotool mousemove --window "$win" 990 568 click 1
+xdotool mousemove --window "$win" 990 600 click 1
 xdotool mousemove 25 25
 sleep .8
-xdotool mousemove --window "$win" 1160 605 click 1
+xdotool mousemove --window "$win" 1160 637 click 1
 xdotool mousemove 25 25
 sleep 5
 check_title 'compute / fluxterm-demo'

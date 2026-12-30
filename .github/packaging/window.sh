@@ -65,7 +65,7 @@ for i in {1..5}; do
       xdotool mousemove 25 25
       sleep 2
       import -window root /tmp/Ownership.png
-      xdotool mousemove --window "$win" 940 339 click 1
+      xdotool mousemove --window "$win" 940 371 click 1
       xdotool mousemove 25 25
       sleep 2
       import -window root /tmp/TwoCards.png
@@ -104,7 +104,7 @@ for i in {1..5}; do
       import -window root /tmp/Rename.png
       xdotool key Return
       sleep .8
-      xdotool mousemove --window "$win" 1160 684 click 1
+      xdotool mousemove --window "$win" 1160 716 click 1
       sleep 2
       xdotool getwindowname "$win"
       xdotool mousemove --window "$win" 316 24 mousedown 1

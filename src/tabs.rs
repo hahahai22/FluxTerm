@@ -38,25 +38,37 @@ impl ControlState {
 }
 
 pub(super) struct Tab {
+    pub boxes: bool,
     pub control: ControlState,
     pub id: usize,
     pub alias: String,
     pub followed: Option<String>,
     pub rows: Vec<CachedRow>,
     pub ready: bool,
+    pub wheel: f32,
     serial: usize,
 }
 impl Tab {
     pub fn new(id: usize) -> Self {
         Self {
             id,
+            boxes: false,
             control: ControlState::default(),
             alias: String::new(),
             followed: None,
             rows: Vec::new(),
             ready: false,
+            wheel: 0.,
             serial: 1,
         }
+    }
+    // Each split receives wheel events independently of keyboard focus.
+    // Preserve sub-line trackpad motion with the pane, including during drags.
+    pub fn wheel_lines(&mut self, delta: f32) -> i32 {
+        self.wheel += delta;
+        let lines = self.wheel.trunc() as i32;
+        self.wheel -= lines as f32;
+        lines
     }
 }
 #[derive(Clone, Copy)]
@@ -533,6 +545,18 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::{display, relocate, remap};
+    #[test]
+    fn split_scroll_residue_stays_with_each_tab_after_drag() {
+        let mut tabs = vec![super::Tab::new(4), super::Tab::new(7)];
+        assert_eq!(tabs[0].wheel_lines(0.75), 0);
+        assert_eq!(tabs[1].wheel_lines(0.5), 0);
+        relocate(&mut tabs, 0, 1);
+        assert_eq!(tabs[1].wheel_lines(0.25), 1);
+        assert_eq!(tabs[0].wheel_lines(0.5), 1);
+        assert_eq!(tabs[1].wheel_lines(-2.25), -2);
+        assert_eq!(tabs[0].wheel_lines(-0.75), 0);
+        assert_eq!(tabs[1].wheel_lines(-0.75), -1);
+    }
     #[test]
     fn control_results_stay_on_tab_and_drop_after_reroute() {
         let mut tabs = vec![super::Tab::new(4), super::Tab::new(7)];
