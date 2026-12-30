@@ -73,10 +73,12 @@ impl Summary {
             strip = strip.child(small("部分缺失").flex_none().text_color(rgb(ui().warning)));
         }
         for f in self.fields.iter().take(self.count(width)) {
+            let value: &str = &f.value;
+            let label: &str = &f.label;
             strip = strip.child(div().flex().flex_none().items_center().gap_1()
                 .child(small(f.label.clone()))
-                .child(div().text_color(rgb(if &*f.value == "—" { ui().muted }
-                    else if &*f.label == "显存" { ui().accent } else { ui().success }))
+                .child(div().text_color(rgb(if value == "—" { ui().muted }
+                    else if label == "显存" { ui().accent } else { ui().success }))
                     .child(f.value.clone())));
         }
         strip
@@ -96,8 +98,8 @@ mod tests {
         ));
         let s = Summary::new("compute", &sample);
         assert_eq!(s.count(615.), 5);
-        assert_eq!(&*s.fields[1].value, "69/128 GiB");
-        assert_eq!(&*s.fields[4].value, "1/1");
+        assert_eq!(s.fields[1].value.to_string(), "69/128 GiB");
+        assert_eq!(s.fields[4].value.to_string(), "1/1");
         assert!(s.count(400.) >= 2 && s.count(400.) < 5);
         assert_eq!(s.count(115.), 0);
     }
