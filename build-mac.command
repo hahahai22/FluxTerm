@@ -11,7 +11,19 @@ export CARGO_TARGET_DIR="$PWD/target"
 export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
 test -d "$SDKROOT"
 for tool in cargo rustup lipo codesign hdiutil; do command -v "$tool" >/dev/null || { echo "未找到 $tool";exit 1; };done
+# Intel runners may also have a separate Homebrew rustc. Ensure cargo,
+# rustc and both target standard libraries use the same rustup sysroot.
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
+RUSTC=$(rustup which rustc)
+export RUSTC
+export PATH="$(dirname "$RUSTC"):$PATH"
+"$RUSTC" -Vv
+cargo -V
+for arch in aarch64 x86_64; do
+  libdir=$("$RUSTC" --target "$arch-apple-darwin" --print target-libdir)
+  test -d "$libdir"
+  ls "$libdir"/libstd-*.rlib >/dev/null
+done
 cargo test --locked --no-default-features --lib -- --nocapture
 for arch in aarch64 x86_64;do
  cargo build --locked --release --target "$arch-apple-darwin" --bin fluxterm
