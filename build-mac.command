@@ -36,8 +36,39 @@ codesign --force --sign - "$app"
 codesign --verify --strict --verbose "$app"
 ln -s /Applications "$stage/Applications"
 out="$PWD/dist/FluxTerm-$version.dmg"
-hdiutil create -ov -volname FluxTerm -srcfolder "$stage" -format UDZO -fs HFS+ "$out"
-hdiutil verify "$out"
+# Build in a separate directory. A failed verification must never leave
+# a new candidate under the name that release automation will publish.
+work=$(mktemp -d "$PWD/dist/verify.XXXXXX")
+trap 'rm -rf "$stage" "$work"' EXIT
+make_image() {
+  local candidate="$work/FluxTerm.dmg" raw="$work/stage.dmg"
+  if hdiutil create -ov -volname FluxTerm -srcfolder "$stage" -format UDZO -fs HFS+ "$candidate" &&
+    hdiutil verify "$candidate"; then
+    mv -f "$candidate" "$out"
+    return $?
+  fi
+  echo "Retrying disk image with an uncompressed APFS stage" >&2
+  rm -f "$candidate"
+  hdiutil create -ov -volname FluxTerm -srcfolder "$stage" -format UDRW -fs APFS "$raw" &&
+    hdiutil convert "$raw" -format UDZO -o "$candidate" &&
+    hdiutil verify "$candidate" &&
+    mv -f "$candidate" "$out"
+}
+if ! make_image; then
+  # Only a test build may substitute a ZIP. Releases still require a verified DMG.
+  [[ "${FT_MAC_PREVIEW:-}" == 1 ]] || exit 1
+  echo "::warning::Disk image verification failed. Testing a standalone app archive."
+  out="$PWD/dist/FluxTerm-$version.zip"
+  ditto -c -k --keepParent --sequesterRsrc "$app" "$work/FluxTerm.zip"
+  unzip -tq "$work/FluxTerm.zip"
+  ditto -x -k "$work/FluxTerm.zip" "$work/restored"
+  app="$work/restored/FluxTerm.app"
+  exe="$app/Contents/MacOS/FluxTerm"
+  test -x "$exe"
+  codesign --verify --strict --verbose "$app"
+  lipo "$exe" -verify_arch arm64 x86_64
+  mv -f "$work/FluxTerm.zip" "$out"
+fi
 shasum -a 256 "$out"
 echo "$out"
 if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
