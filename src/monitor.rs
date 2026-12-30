@@ -244,12 +244,14 @@ impl Snapshot {
                     a.ram = value(ratio(n, d), "%", 1);
                 }
                 ["GPU", idx, uuid, model, u, m, c, w, cap, temp] => {
+                    let used_mib = number(m).filter(|_| !m.ends_with('%'));
                     a.devices.push(crate::ownership::Device {
                         key: uuid.to_string(),
+                        used_mib,
                         ..Default::default()
                     });
                     a.models.push(model.to_string());
-                    let n = number(m).filter(|_| !m.ends_with('%')).map(|v| v / 1024.);
+                    let n = used_mib.map(|v| v / 1024.);
                     let d = number(c).map(|v| v / 1024.);
                     used = used.zip(n).map(|(x, y)| x + y);
                     total = total.zip(d).map(|(x, y)| x + y);

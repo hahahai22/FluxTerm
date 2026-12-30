@@ -22,6 +22,7 @@ pub(super) struct CardState {
     open: BTreeSet<String>,
     full: BTreeSet<String>,
     selected: Option<(String, String)>,
+    single_card: bool,
     page: usize,
     initialized: bool,
     scroll: ScrollHandle,
@@ -37,6 +38,7 @@ impl Default for CardState {
             open: BTreeSet::new(),
             full: BTreeSet::new(),
             selected: None,
+            single_card: false,
             page: 0,
             initialized: false,
             scroll: ScrollHandle::new(),
@@ -81,17 +83,40 @@ impl CardState {
     }
 
     fn follow(&mut self, sample: &Snapshot, index: usize) {
-        if !self.map.rows.contains(&index) {
-            self.map.filter(sample, Scope::Machine);
-        }
         self.page = self.map.rows.iter().position(|&i| i == index).unwrap_or(0) / PAGE_SIZE;
         self.open.clear();
         for &(device, _) in &self.map.entries[index].cards {
-            self.open.insert(sample.devices[device].key.clone());
+            let key = &sample.devices[device].key;
+            if !self.single_card || matches!(&self.map.scope, Scope::Card(k) if k == key) {
+                self.open.insert(key.clone());
+            }
         }
     }
 
-    pub(super) fn sync(&mut self, sample: &Snapshot) {
+    fn inspect(&mut self, sample: &Snapshot, index: usize, key: Option<&str>) {
+        let Some(c) = sample.containers.get(index) else { return };
+        if self.usage(index).is_none() { return; }
+        let was_selected = self.linked(c);
+        if let Some(key) = key {
+            if !self.map.entries[index].cards.iter().any(|&(i, _)| sample.devices[i].key == key) {
+                return;
+            }
+            self.map.filter(sample, Scope::Card(key.to_owned()));
+        } else if was_selected && !self.single_card {
+            self.selected = None;
+            self.open.clear();
+            return;
+        } else if !self.map.rows.contains(&index) {
+            // An explicit click on a process can leave an existing filter.
+            self.map.filter(sample, Scope::Machine);
+        }
+        self.single_card = key.is_some();
+        self.selected = Some((c.engine.clone(), c.id.clone()));
+        self.follow(sample, index);
+        self.scroll.scroll_to_item(0);
+    }
+
+    pub(super) fn sync(&mut self, sample: &Snapshot, pinned: Option<(&str, &str)>) {
         let old_scope = self.map.scope.clone();
         self.map.sample(sample);
         if self.map.scope != old_scope { self.page = 0; }
@@ -108,9 +133,23 @@ impl CardState {
             self.groups[slot].push(i);
         }
         self.sort(sample);
+        if !self.initialized && let Some((engine, id)) = pinned && sample.error.is_empty() {
+            // A container shell belongs to this exact host workload. Avoid
+            // opening an unrelated hot device if no assignment was observed.
+            self.initialized = true;
+            if let Some(i) = sample.containers.iter().position(|c| c.engine == engine && c.id == id) {
+                self.page = i / PAGE_SIZE;
+                if self.usage(i).is_some() {
+                    self.selected = Some((engine.to_owned(), id.to_owned()));
+                    self.single_card = false;
+                }
+            }
+        }
         if self.selected.is_some() {
+            // Sampling must never broaden a filter when a process moves.
             if let Some(i) = sample.containers.iter().position(|c| self.linked(c))
-                && self.usage(i).is_some()
+                && self.usage(i).is_some() && self.map.rows.contains(&i)
+                && (!self.single_card || old_scope == self.map.scope)
             {
                 self.follow(sample, i);
             } else {
@@ -192,9 +231,9 @@ impl Desk {
         let map = &self.expanded_cards.map;
         let revision = self.revision;
         let mut bar = div().flex_none().flex().items_center().flex_wrap().gap_1().mt_1().mb_1();
-        let item = |index: usize, name: String, value: Scope| {
+        let item = |name: String, value: Scope| {
             let chosen = map.scope == value;
-            div().id(("card-filter", index)).cursor_pointer().px_2().h(px(24.))
+            div().id(SharedString::from(format!("card-filter-{value:?}"))).cursor_pointer().px_2().h(px(24.))
                 .flex().items_center().text_size(px(11.)).rounded_md()
                 .text_color(rgb(if chosen { ui().accent } else {ui().muted}))
                 .when(chosen, |d| d.bg(rgb(ui().active)))
@@ -211,14 +250,14 @@ impl Desk {
                     cx.notify();
                 }))
         };
-        bar = bar.child(item(0, "整机".into(), Scope::Machine));
+        bar = bar.child(item("整机".into(), Scope::Machine));
         for (i, card) in map.cards.iter().enumerate() {
             if !card.unique { continue; }
             let name = format!("{} · {}", card.label, card.count);
-            bar = bar.child(item(i+1, name, Scope::Card(sample.devices[i].key.clone())));
+            bar = bar.child(item(name, Scope::Card(sample.devices[i].key.clone())));
         }
         if map.unlinked > 0 || map.scope == Scope::Unlinked {
-            bar = bar.child(item(map.cards.len()+1, format!("未关联 · {}", map.unlinked), Scope::Unlinked));
+            bar = bar.child(item(format!("未关联 · {}", map.unlinked), Scope::Unlinked));
         }
         bar
     }
@@ -251,7 +290,7 @@ impl Desk {
     // A sample can reorder the rows between mouse-down and mouse-up. Give
     // the GPUI element and its handler a stable identity, not a row number.
     pub(super) fn owner_link(
-        &self, label: Div, kind: &str, c: &Container, cx: &mut Context<Self>,
+        &self, label: Div, kind: &str, c: &Container, device: Option<String>, cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let revision = self.revision;
         let (engine, id) = (c.engine.clone(), c.id.clone());
@@ -259,29 +298,13 @@ impl Desk {
             .cursor_pointer().hover(|d| d.text_color(rgb(ui().accent)))
             .on_click(cx.listener(move |s, _, _, cx| {
                 if s.revision != revision { return; }
-                if let Some(index) = s.stats.as_ref().and_then(|a| {
-                    a.containers.iter().position(|item| item.engine == engine && item.id == id)
-                }) {
-                    s.inspect_container(index, cx)
+                let Some(sample) = s.stats.as_ref() else { return; };
+                if let Some(index) = sample.containers.iter().position(|c| c.engine == engine && c.id == id) {
+                    s.expanded_cards.inspect(sample, index, device.as_deref());
+                    s.manage = None;
+                    cx.notify();
                 }
             }))
-    }
-
-    pub(super) fn inspect_container(&mut self, i: usize, cx: &mut Context<Self>) {
-        let Some(sample) = self.stats.as_ref() else { return };
-        let Some(c) = sample.containers.get(i) else { return };
-        let state = &mut self.expanded_cards;
-        if state.usage(i).is_none() { return; }
-        if state.linked(c) {
-            state.selected = None;
-            state.open.clear();
-        } else {
-            state.selected = Some((c.engine.clone(), c.id.clone()));
-            state.follow(sample, i);
-            state.scroll.scroll_to_item(0);
-        }
-        self.manage = None;
-        cx.notify();
     }
 
     fn process_panel(&self, i: usize, card: &fluxterm::ownership::Device, cx: &mut Context<Self>) -> Div {
@@ -310,7 +333,7 @@ impl Desk {
             let name = div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(ui().success)).child(group.label.clone());
             heading = if let Some(c) = group.container.and_then(|index| self.stats.as_ref()?.containers.get(index)) {
-                heading.child(self.owner_link(name, &format!("owner-{i}"), c, cx))
+                heading.child(self.owner_link(name, &format!("owner-{}", card.key), c, None, cx))
             } else {
                 heading.child(name)
             };
@@ -324,6 +347,11 @@ impl Desk {
                 );
                 left -= 1;
             }
+        }
+        if let Some(delta) = &self.expanded_cards.map.cards[i].delta {
+            d = d.child(div().flex().items_center().justify_between().h(px(20.))
+                .child(small("设备用量 − 全部进程"))
+                .child(small(delta.clone())));
         }
         if card.count > 8 {
             let key = card.key.clone();
@@ -682,6 +710,45 @@ mod tests {
         assert_eq!(container_range(99, PAGE_SIZE + 1), PAGE_SIZE..PAGE_SIZE + 1);
     }
     #[test]
+    fn pinned_session_uses_its_cards_and_respects_manual_collapse() {
+        let id = "b".repeat(64);
+        let log = format!("BOX|docker|{id}|active|running\nGPU|0|a|H100|98|2048|4096|100|200|50\n\
+            GPU|1|b|H100|20|2048|4096|100|200|50\nPROC|b|1|512|{id}|task|0|smi");
+        let s = Snapshot::parse(&log);
+        let mut view = CardState::default();
+        let pinned = Some(("docker", id.as_str()));
+        view.sync(&s, pinned);
+        assert!(view.linked(&s.containers[0]));
+        assert_eq!(view.open, std::collections::BTreeSet::from(["b".to_owned()]));
+        view.open.clear();
+        view.selected = None;
+        view.sync(&s, pinned);
+        assert!(view.open.is_empty());
+        view.clear();
+        view.sync(&s, Some(("podman", id.as_str())));
+        assert!(view.selected.is_none() && view.open.is_empty());
+    }
+    #[test]
+    fn card_click_tracks_one_device_without_broadening_on_migration() {
+        use super::Scope;
+        let id = "c".repeat(64);
+        let log = format!("BOX|docker|{id}|serve|running\nGPU|0|a|H100|98|2048|4096|100|200|50\n\
+            GPU|1|b|H100|20|2048|4096|100|200|50\nPROC|a|1|512|{id}|task|0|smi");
+        let s = Snapshot::parse(&format!("{log}\nPROC|b|1|256|{id}|task|0|smi"));
+        let mut view = CardState::default();
+        view.sync(&s, None);
+        view.inspect(&s, 0, Some("b"));
+        assert_eq!(view.open, std::collections::BTreeSet::from(["b".to_owned()]));
+        view.inspect(&s, 0, Some("a"));
+        assert_eq!(view.open, std::collections::BTreeSet::from(["a".to_owned()]));
+        view.inspect(&s, 0, None);
+        assert_eq!(view.open.len(), 2);
+        view.inspect(&s, 0, Some("b"));
+        view.sync(&Snapshot::parse(&log), None);
+        assert_eq!(view.map.scope, Scope::Card("b".into()));
+        assert!(view.selected.is_none() && view.map.rows.is_empty() && view.open.is_empty());
+    }
+    #[test]
     fn selected_owner_follows_reordering_between_pages() {
         let id = "b".repeat(64);
         let mut log = String::new();
@@ -692,18 +759,18 @@ mod tests {
         let mut sample = Snapshot::parse(&log);
         let mut view = CardState::default();
         view.selected = Some(("docker".to_owned(), id));
-        view.sync(&sample);
+        view.sync(&sample, None);
         assert_eq!(view.page, 1);
         assert_eq!(view.usage(PAGE_SIZE), Some("1.0 GiB"));
         assert!(view.usage(0).is_none());
         sample.containers.swap(0, PAGE_SIZE);
         sample.devices[0].owners[0].container = Some(0);
-        view.sync(&sample);
+        view.sync(&sample, None);
         assert_eq!(view.page, 0);
         assert_eq!(view.usage(0), Some("1.0 GiB"));
         assert!(view.usage(PAGE_SIZE).is_none());
         view.page = 8;
-        view.sync(&Snapshot::default());
+        view.sync(&Snapshot::default(), None);
         assert_eq!(view.page, 0);
         assert!(view.selected.is_none());
     }
@@ -713,13 +780,13 @@ mod tests {
             "GPU|2|a|H100|9|128|1024|83|100|47\nGPU|10|b|H100|92|256|1024|120|200|49\nGPU|3|c|H100||||||",
         );
         let mut view = CardState::default();
-        view.sync(&sample);
+        view.sync(&sample, None);
         assert_eq!(view.groups[0], [0, 2, 1]);
         assert!(view.open.contains("b"));
         view.open.clear();
         view.column = 3;
         view.descending = true;
-        view.sync(&sample);
+        view.sync(&sample, None);
         assert_eq!(view.groups[0], [1, 0, 2]);
         assert!(view.open.is_empty());
     }
@@ -732,10 +799,10 @@ mod tests {
         let mut view = CardState::default();
         view.selected = Some(("docker".to_string(), id.clone()));
         view.initialized = true;
-        view.sync(&Snapshot::parse(&log));
+        view.sync(&Snapshot::parse(&log), None);
         assert_eq!(view.usage(0), Some("≥1.0 GiB"));
         assert_eq!(view.open.len(), 2);
-        view.sync(&Snapshot::parse(&log.replace("docker", "podman")));
+        view.sync(&Snapshot::parse(&log.replace("docker", "podman")), None);
         assert!(view.selected.is_none());
         assert!(view.open.is_empty());
     }

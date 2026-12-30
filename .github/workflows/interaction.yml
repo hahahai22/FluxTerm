@@ -71,4 +71,6 @@ jobs:
             /tmp/AllCards.png
             /tmp/Machine.png
             /tmp/CardScope.png
+            /tmp/CardDetail.png
+            /tmp/Container.png
             /tmp/view.png

@@ -14,6 +14,8 @@ pub struct Owner {
     /// Index in this snapshot's final container list, only for an exact,
     /// unambiguous full-ID match. Never identify containers by display name.
     pub container: Option<usize>,
+    /// True only for an explicit host cgroup, never inferred from a missing ID.
+    pub host: bool,
     pub label: String,
     pub usage: String,
     pub processes: Vec<Process>,
@@ -21,6 +23,9 @@ pub struct Owner {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Device {
     pub key: String,
+    /// Direct device reading. A utilization percentage cannot be reconciled
+    /// with process byte counts, even when total capacity is available.
+    pub used_mib: Option<f64>,
     pub owners: Vec<Owner>,
     pub count: usize,
 }
@@ -69,6 +74,28 @@ pub fn size(mib: Option<f64>) -> String {
         Some(n) => format!("{n:.0} MiB"),
     }
 }
+/// Round complete totals normally, but never round a lower bound upwards.
+pub fn format_total(mib: f64, known: usize, count: usize, decimals: usize) -> String {
+    let partial = known < count;
+    if known == 0 || !mib.is_finite() || mib < 0. || (partial && mib == 0.) {
+        return "—".into();
+    }
+    if partial && mib < 1. {
+        return ">0 MiB".into();
+    }
+    let prefix = if partial { "≥" } else { "" };
+    let value = if mib >= 1024. {
+        let decimals = decimals.min(2);
+        let scale = 10_f64.powi(decimals as i32);
+        let gib = mib / 1024.;
+        let gib = if partial { (gib * scale).floor() / scale } else { gib };
+        format!("{gib:.decimals$} GiB")
+    } else {
+        size(Some(if partial { (mib * 10.).floor() / 10. } else { mib }))
+    };
+    format!("{prefix}{value}")
+}
+
 fn sum(rows: &[Process]) -> String {
     let mut known = 0;
     let mut total = 0.;
@@ -76,16 +103,7 @@ fn sum(rows: &[Process]) -> String {
         known += 1;
         total += mib;
     }
-    if known == 0 {
-        return "—".into();
-    }
-    let partial = if known != rows.len() { "≥" } else { "" };
-    let text = if total >= 1024. {
-        format!("{:.2} GiB", total / 1024.)
-    } else {
-        size(Some(total))
-    };
-    format!("{partial}{text}")
+    format_total(total, known, rows.len(), 2)
 }
 pub(crate) fn attach(s: &mut Snapshot, log: &str) {
     let mut raw = BTreeMap::<(&str, u32), Parts>::new();
@@ -242,6 +260,7 @@ pub(crate) fn attach(s: &mut Snapshot, log: &str) {
         card.count += rows.len();
         card.owners.push(Owner {
             container,
+            host: owner == Origin::Host,
             label,
             usage,
             processes: rows,
@@ -257,6 +276,20 @@ pub(crate) fn attach(s: &mut Snapshot, log: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn partial_totals_never_overstate_known_memory() {
+        assert_eq!(format_total(0., 0, 2, 2), "—");
+        assert_eq!(format_total(0., 1, 2, 2), "—");
+        assert_eq!(format_total(0., 2, 2, 2), "0 MiB");
+        assert_eq!(format_total(0.5, 1, 2, 2), ">0 MiB");
+        assert_eq!(format_total(0.5, 2, 2, 2), "<1 MiB");
+        assert_eq!(format_total(1.99, 1, 2, 2), "≥1.9 MiB");
+        assert_eq!(format_total(1023.99, 1, 2, 2), "≥1023.9 MiB");
+        assert_eq!(format_total(2047.99, 1, 2, 2), "≥1.99 GiB");
+        assert_eq!(format_total(2047.99, 1, 2, 1), "≥1.9 GiB");
+        assert_eq!(format_total(2047.99, 2, 2, 2), "2.00 GiB");
+    }
+
     #[test]
     fn placeholders_and_duplicate_keys_keep_processes_unmapped() {
         let id = "c".repeat(64);
@@ -317,6 +350,7 @@ mod tests {
         assert_eq!(owners[0].label, "归属未知");
         assert_eq!(owners[1].label, "宿主机");
         assert_eq!(owners[2].label, "容器 cccccccccccc… · 未匹配");
+        assert_eq!(owners.iter().map(|o| o.host).collect::<Vec<_>>(), [false, true, false]);
         assert!(owners.iter().all(|o| o.container.is_none()));
     }
 

@@ -1308,7 +1308,10 @@ fn main() {
                                         {
                                             prev.error = info.error;
                                         } else {
-                                            s.expanded_cards.sync(&info);
+                                            let pane = &s.panes[s.active];
+                                            let pinned = pane.target.as_ref().zip(pane.container_id.as_deref())
+                                                .map(|((engine, _), id)| (engine.as_str(), id));
+                                            s.expanded_cards.sync(&info, pinned);
                                             s.stats = Some(info);
                                         }
                                         dirty = true

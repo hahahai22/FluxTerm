@@ -4,16 +4,19 @@ xdotool windowsize "$win" 1240 950
 xdotool windowmove "$win" 100 14
 sleep 1
 import -window root /tmp/AllCards.png
-xdotool mousemove --window "$win" 940 319 click 1
+xdotool mousemove --window "$win" 940 339 click 1
 xdotool mousemove 25 25
 sleep .7
 import -window root /tmp/Machine.png
-xdotool mousemove --window "$win" 990 548 click 1
+xdotool mousemove --window "$win" 990 568 click 1
 xdotool mousemove 25 25
 sleep .7
 import -window root /tmp/CardScope.png
-xdotool mousemove --window "$win" 924 548 click 1
+# Open the second card from the container's per-device usage.
+xdotool mousemove --window "$win" 1072 654 click 1
 xdotool mousemove 25 25
+sleep .8
+import -window root /tmp/CardDetail.png
 xdotool windowsize "$win" 1240 780
 xdotool windowmove "$win" 100 97
 sleep 1
@@ -41,6 +44,25 @@ check_title compute
 type_line 'clear; hostname; docker top fluxterm-demo -eo pid,comm'
 sleep 2
 import -window root /tmp/Direct.png
+# Enter the multi-card owner from a direct SSH session and inspect its PID 1.
+xdotool windowsize "$win" 1240 950
+xdotool windowmove "$win" 100 14
+sleep 1
+xdotool mousemove --window "$win" 990 568 click 1
+xdotool mousemove 25 25
+sleep .8
+xdotool mousemove --window "$win" 1160 605 click 1
+xdotool mousemove 25 25
+sleep 5
+check_title 'compute / fluxterm-demo'
+type_line 'read node < /etc/hostname; echo "$node"'
+type_line 'read task < /proc/1/comm; echo "PID 1  $task"'
+sleep 1
+import -window root /tmp/Container.png
+xdotool key ctrl+shift+w
+sleep 3
+check_title compute
+xdotool windowmove "$win" 100 97
 xdotool windowsize "$win" 615 645
 sleep 3
 import -window root /tmp/Narrow.png

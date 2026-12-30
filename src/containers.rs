@@ -22,6 +22,9 @@ impl Desk {
         let available =
             !self.panes[self.active].ended && !self.paused && self.visible && !self.tab_data[self.active].control.busy
                 && self.stats.as_ref().is_some_and(|a| a.error.is_empty() && a.hops.is_empty());
+        let pane = &self.panes[self.active];
+        let current = !pane.ended && pane.target.as_ref().is_some_and(|(engine, _)| *engine == c.engine)
+            && pane.container_id.as_deref() == Some(c.id.as_str());
         let linked = self.expanded_cards.linked(c);
         let usage = self.expanded_cards.usage(index);
         let name = div()
@@ -31,7 +34,7 @@ impl Desk {
             .child(div().size(px(6.)).flex_none().rounded_full()
                 .bg(rgb(if running { ui().success } else { ui().muted })));
         line = if usage.is_some() {
-            line.child(self.owner_link(name, "inspect", c, cx))
+            line.child(self.owner_link(name, "inspect", c, None, cx))
         } else {
             line.child(name)
         };
@@ -46,7 +49,8 @@ impl Desk {
                 line.child(small(if running { c.engine.clone() } else {
                         format!("{} · {}", c.engine, c.state())
                     }))
-                    .when(running && available && !c.actions().is_empty(), |d| {
+                    .when(current, |d| d.child(small("当前").text_color(rgb(ui().success))))
+                    .when(!current && running && available && !c.actions().is_empty(), |d| {
                         let id = c.id.clone();
                         let target = (c.engine.clone(), c.name.clone());
                         d.child(
@@ -91,7 +95,7 @@ impl Desk {
                 .child(small(c.mem.clone()).truncate());
             info = if let Some(value) = usage {
                 let label = small(format!("总显存 {value}")).text_color(rgb(ui().accent));
-                info.child(self.owner_link(label, "vram", c, cx))
+                info.child(self.owner_link(label, "vram", c, None, cx))
             } else {
                 info.child(small(c.percent.clone()))
             };
@@ -107,13 +111,14 @@ impl Desk {
                     let label = small(format!("{}  {}", card.label, value))
                         .flex_none().px_1().rounded_sm().bg(rgb(ui().raised))
                         .text_color(rgb(if focused { ui().accent } else { ui().fg }));
-                    cards = cards.child(self.owner_link(label, &format!("card-{device}"), c, cx));
+                    if let Some(sample) = self.stats.as_ref() {
+                        let key = &sample.devices[*device].key;
+                        cards = cards.child(self.owner_link(label, &format!("card-{key}"), c, Some(key.clone()), cx));
+                    }
                 }
                 row = row.child(cards);
             } else if running {
-                let incomplete = self.stats.as_ref().is_none_or(|s| s.devices.is_empty()
-                    || !s.unmapped.is_empty() || !s.warnings.is_empty());
-                let hint = if incomplete { "未获得用卡信息" } else { "未观测到用卡" };
+                let hint = if map.incomplete { "用卡归属信息不足" } else { "未观测到用卡" };
                 row = row.child(small(hint).mt_1());
             }
         }
