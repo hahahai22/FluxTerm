@@ -84,7 +84,9 @@ jobs:
 
   mac-preview:
     if: github.event_name == 'push' && contains(github.event.head_commit.message, '[mac-preview]')
-    runs-on: macos-26
+    # Both hosts cross-compile the universal application. A rerun switches
+    # runner pools if a host fails to start or the disk tools are unhealthy.
+    runs-on: ${{ github.run_attempt == 1 && 'macos-15-intel' || 'macos-26' }}
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
