@@ -279,7 +279,7 @@ impl Desk {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Snapshot, still_running};
     #[test]
     fn enter_rechecks_identity_after_refresh() {
         let id = "a".repeat(64);
