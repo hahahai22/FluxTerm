@@ -3,6 +3,9 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 if [[ "$(uname -s)" != Darwin ]]; then echo "原生应用需要在 macOS 上构建"; exit 1; fi
+version=$(cat .github/release-version)
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+grep -Fxq "version=\"$version\"" Cargo.toml
 export MACOSX_DEPLOYMENT_TARGET=13.0
 export CARGO_TARGET_DIR="$PWD/target"
 export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
@@ -28,11 +31,11 @@ lipo "$exe" -verify_arch arm64 x86_64
 lipo -info "$exe"
 bash macos/check-links.sh "$exe"
 plutil -lint "$app/Contents/Info.plist"
-test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$app/Contents/Info.plist")" = "0.13.0"
+test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$app/Contents/Info.plist")" = "$version"
 codesign --force --sign - "$app"
 codesign --verify --strict --verbose "$app"
 ln -s /Applications "$stage/Applications"
-out="$PWD/dist/FluxTerm-0.13.0.dmg"
+out="$PWD/dist/FluxTerm-$version.dmg"
 hdiutil create -ov -volname FluxTerm -srcfolder "$stage" -format UDZO -fs HFS+ "$out"
 hdiutil verify "$out"
 shasum -a 256 "$out"
