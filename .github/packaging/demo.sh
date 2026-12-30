@@ -3,7 +3,9 @@
 set -euo pipefail
 [[ "$GITHUB_ACTIONS" == true && "$FT_RUNNER" == github-hosted ]]
 temp=$(mktemp -d)
+unset extra_id p3
 cleanup(){
+  if [[ -n "${extra_id:-}" ]]; then docker rm -f "$extra_id" >/dev/null || true; fi
   if [[ -n "${cid:-}" ]]; then docker rm -f "$cid" >/dev/null || true; fi
   if [[ -n "${image:-}" ]]; then docker image rm "$image" >/dev/null || true; fi
   rm -rf "$temp"
@@ -17,8 +19,13 @@ cp "$temp/root/bin/sleep" "$temp/root/bin/prefill"
 cp "$temp/root/bin/sleep" "$temp/root/bin/decode"
 cp "$temp/root/bin/dash" "$temp/root/bin/sh"
 image=$(tar -C "$temp/root" -cf - . | docker import --change 'ENV PATH=/bin' -)
-cid=$(docker run --network none --name fluxterm-demo -d "$image" /bin/prefill 180)
-docker exec -d "$cid" /bin/decode 180
+if [[ "${GITHUB_WORKFLOW:-}" == "Desktop interaction check" ]]; then
+  extra_id=$(docker run --network none --name fluxterm-aux -d "$image" /bin/prefill 300)
+  p3=$(docker inspect --format '{{.State.Pid}}' "$extra_id")
+  [[ "$p3" =~ ^[1-9][0-9]*$ ]]
+fi
+cid=$(docker run --network none --name fluxterm-demo -d "$image" /bin/prefill 300)
+docker exec -d "$cid" /bin/decode 300
 sleep 1
 p1=$(docker inspect --format '{{.State.Pid}}' "$cid")
 p2=$(docker top "$cid" -eo pid,comm | awk '$2=="decode"{print $1;exit}')
@@ -36,6 +43,9 @@ echo '| 0 0 | $p1 | prefill | 32768 |'
 echo '| 0 0 | $p2 | decode | 16384 |'
 echo '| 1 0 | $p2 | decode | 19456 |'
 CLI
+if [[ -n "${p3:-}" ]]; then
+  printf "echo '| 1 0 | %s | prefill | 1024 |'\n" "$p3" >>"$temp/npu-smi"
+fi
 chmod +x "$temp/npu-smi"
 export PATH="$temp:$PATH"
 export FT_DEMO=1

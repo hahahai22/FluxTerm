@@ -1,4 +1,22 @@
 # Sourced by the isolated X11 desktop test after the demo is ready.
+# One multi-card container and a second container sharing NPU 1.
+xdotool windowsize "$win" 1240 950
+xdotool windowmove "$win" 100 14
+sleep 1
+import -window root /tmp/AllCards.png
+xdotool mousemove --window "$win" 940 319 click 1
+xdotool mousemove 25 25
+sleep .7
+import -window root /tmp/Machine.png
+xdotool mousemove --window "$win" 990 548 click 1
+xdotool mousemove 25 25
+sleep .7
+import -window root /tmp/CardScope.png
+xdotool mousemove --window "$win" 924 548 click 1
+xdotool mousemove 25 25
+xdotool windowsize "$win" 1240 780
+xdotool windowmove "$win" 100 97
+sleep 1
 # The config lives under a temporary HOME. Select an actual loopback alias.
 printf 'Include "%s/config"\n' "$FT_CONFIG_HOME" >> "$HOME/.ssh/config"
 xdotool key ctrl+shift+t

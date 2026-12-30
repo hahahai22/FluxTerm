@@ -45,6 +45,29 @@ fn paste_text(s: &str, bracketed: bool) -> String {
 pub fn valid_host(s: &str) -> bool {
     Endpoint::parse(s).is_ok()
 }
+
+// Keep display names separate from the argument passed to docker/podman.
+// A pinned target never falls back to a replacement with the same name.
+fn container_exec<'a>(name: &'a str, id: Option<&'a str>) -> Result<[&'a str; 4]> {
+    if let Some(id) = id {
+        ensure!(
+            id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "缺少有效的完整容器 ID，请刷新后重试"
+        );
+    }
+    Ok(["exec", "-it", id.unwrap_or(name), "sh"])
+}
+
+#[cfg(unix)]
+fn pinned_link(source: Option<Link>) -> Result<Link> {
+    use std::os::unix::fs::FileTypeExt;
+    let link = source.ok_or_else(|| anyhow::anyhow!("缺少来源 SSH 连接，请先连接主机"))?;
+    ensure!(
+        link.socket().symlink_metadata().is_ok_and(|m| m.file_type().is_socket()),
+        "来源 SSH 连接已断开，请先重连主机"
+    );
+    Ok(link)
+}
 #[derive(Clone, Copy, PartialEq)]
 struct Size(usize, usize);
 impl Dimensions for Size {
@@ -95,6 +118,8 @@ pub struct Session {
     dims: Size,
     pub host: String,
     pub target: Option<(String, String)>,
+    /// Immutable container identity from the monitor, separate from the tab title.
+    pub container_id: Option<String>,
     killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
     pub ended: bool,
 }
@@ -111,28 +136,55 @@ impl Session {
         wake: Wake,
         shared: Option<Link>,
     ) -> Result<Self> {
+        Self::connect_inner(host, target, None, wake, shared)
+    }
+    /// Open a container from a specific snapshot. On Unix the source control
+    /// master is mandatory for SSH sessions, including splits and retries.
+    pub fn connect_pinned(
+        host: &str,
+        target: (String, String),
+        id: String,
+        wake: Wake,
+        source: Option<Link>,
+    ) -> Result<Self> {
+        Self::connect_inner(host, Some(target), Some(id), wake, source)
+    }
+    fn connect_inner(
+        host: &str,
+        target: Option<(String, String)>,
+        id: Option<String>,
+        wake: Wake,
+        shared: Option<Link>,
+    ) -> Result<Self> {
         let dest = Endpoint::parse(host)?;
-        let link = if host == "local" || cfg!(windows) {
+        let exec = if let Some((engine, name)) = &target {
+            ensure!(valid_container(engine, name), "Invalid container");
+            Some((engine.as_str(), container_exec(name, id.as_deref())?))
+        } else {
             None
+        };
+        #[cfg(unix)]
+        let link = if host == "local" {
+            None
+        } else if id.is_some() {
+            Some(pinned_link(shared)?)
         } else {
             Some(match shared {
                 Some(l) => l,
                 None => Link::new()?,
             })
         };
-        if let Some((engine, name)) = &target {
-            ensure!(valid_container(engine, name), "Invalid container")
-        }
+        #[cfg(windows)]
+        let link: Option<Link> = { let _ = shared; None };
         let scope = tracking::scope(host, target.is_some())?;
-        let mut cmd = if host == "local" && target.is_some() {
-            let (engine, name) = target.as_ref().unwrap();
+        let mut cmd = if let ("local", Some((engine, args))) = (host, exec) {
             let program = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
                 .iter()
                 .map(|base| std::path::Path::new(base).join(engine))
                 .find(|p| p.is_file())
                 .unwrap_or_else(|| std::path::PathBuf::from(engine));
             let mut c = CommandBuilder::new(program);
-            c.args(["exec", "-it", name.as_str(), "sh"]);
+            c.args(args);
             c
         } else if host == "local" && scope.is_some() {
             let mut c = CommandBuilder::new("/bin/sh");
@@ -159,10 +211,20 @@ impl Session {
                 "ConnectTimeout=12",
             ]);
             if let Some(l) = &link {
-                c.args(["-o", "ControlMaster=auto", "-o", "ControlPersist=10s", "-S"]);
+                if id.is_some() {
+                    // If the master closes after our check, fail in the PTY
+                    // instead of opening a new connection to a different node.
+                    c.args(["-o", "ControlMaster=no", "-o", "ProxyCommand=/usr/bin/false"]);
+                } else {
+                    c.args(["-o", "ControlMaster=auto", "-o", "ControlPersist=10s"]);
+                }
+                c.arg("-S");
                 c.arg(l.socket());
             }
-            if scope.is_some() {
+            if id.is_some() {
+                c.args(["-o", "ClearAllForwardings=yes"]);
+            }
+            if scope.is_some() || id.is_some() {
                 c.args(["-o", "RemoteCommand=none"]);
             }
             c.args(dest.args());
@@ -170,8 +232,9 @@ impl Session {
                 let script = tracking::HOOK;
                 c.arg(format!("sh -c '{script}' ft {id} '{script}'"));
             }
-            if let Some((engine, name)) = &target {
-                c.args([engine.as_str(), "exec", "-it", name.as_str(), "sh"]);
+            if let Some((engine, args)) = exec {
+                c.arg(engine);
+                c.args(args);
             }
             c
         };
@@ -184,6 +247,7 @@ impl Session {
             cmd.cwd(home);
         }
         let mut pane = Self::spawn(host, cmd, wake, target, link)?;
+        pane.container_id = id;
         pane.tracking = scope;
         Ok(pane)
     }
@@ -279,6 +343,7 @@ impl Session {
             dims,
             host: host.into(),
             target,
+            container_id: None,
             killer,
             ended: false,
         })
@@ -802,6 +867,35 @@ mod tests {
             assert!(!valid_host(h))
         }
         assert!(valid_host("dev@gpu-1"));
+    }
+    #[test]
+    fn pinned_exec_uses_the_original_id_even_when_a_name_is_reused() {
+        let id = "ab01".repeat(16);
+        assert_eq!(
+            container_exec("worker", Some(&id)).unwrap(),
+            ["exec", "-it", id.as_str(), "sh"]
+        );
+        assert_eq!(container_exec("worker", None).unwrap()[2], "worker");
+        for bad in [String::new(), "f".repeat(12), "0".repeat(65), "A".repeat(64),
+                    "z".repeat(64), format!("{};", "f".repeat(63))] {
+            assert!(container_exec("worker", Some(&bad)).is_err());
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn pinned_remote_session_requires_its_own_control_socket() {
+        let source = Link::new().unwrap();
+        let connect = |link| Session::connect_pinned(
+            "lab", ("docker".into(), "worker".into()), "a".repeat(64),
+            tokio::sync::mpsc::channel(1).0, link,
+        );
+        assert!(connect(None).is_err());
+        assert!(connect(Some(source.clone())).is_err());
+        std::fs::write(source.socket(), b"not a socket").unwrap();
+        assert!(connect(Some(source.clone())).is_err());
+        std::fs::remove_file(source.socket()).unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(source.socket()).unwrap();
+        assert_eq!(pinned_link(Some(source.clone())).unwrap().socket(), source.socket());
     }
     #[test]
     #[cfg(windows)]

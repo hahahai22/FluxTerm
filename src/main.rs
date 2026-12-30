@@ -6,6 +6,7 @@ const MONO: &str = "Consolas";
 #[cfg(target_os = "linux")]
 const MONO: &str = "DejaVu Sans Mono";
 mod containers;
+mod placements;
 mod actions;
 mod hosts;
 mod strip;
@@ -226,9 +227,7 @@ struct Desk {
     hover_line: Option<usize>,
     manage: Option<String>,
     pending: Option<(fluxterm::monitor::Container, fluxterm::monitor::Action)>,
-    busy: bool,
     revision: u64,
-    message: String,
     hosts: Option<fluxterm::config::Hosts>,
     host_matches: hosts::HostMatches,
     scan: u64,
@@ -319,10 +318,10 @@ impl Desk {
     fn retry(&mut self) {
         let i = self.active;
         if self.panes[i].ended {
-            let p = &self.panes[i];
-            match Session::connect(&p.host, p.target.clone(), self.wake.clone()) {
+            match self.repeat_session(i) {
                 Ok(p) => {
                     self.panes[i] = p;
+                    self.tab_data[i].control.reset();
                     self.tab_data[i].rows.clear();
                     self.tab_data[i].ready = false;
                     self.tab_data[i].followed = None;
@@ -362,7 +361,6 @@ impl Desk {
     fn reset_target(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.feed = None;
-        self.message.clear();
         self.clear_sample();
     }
     fn set_brief(&mut self, brief: bool, cx: &mut Context<Self>) {
@@ -396,9 +394,6 @@ impl Desk {
         }
     }
     fn add(&mut self, h: &str, split: bool) {
-        self.launch(h, None, split)
-    }
-    fn launch(&mut self, h: &str, target: Option<(String, String)>, split: bool) {
         let shared = self
             .panes
             .iter()
@@ -406,7 +401,37 @@ impl Desk {
                 !p.ended && p.host == h && p.link.as_ref().is_some_and(|l| l.socket().exists())
             })
             .and_then(|p| p.link.clone());
-        match Session::connect_shared(h, target, self.wake.clone(), shared) {
+        let opened = Session::connect_shared(h, None, self.wake.clone(), shared);
+        self.accept_session(opened, split);
+    }
+
+    fn repeat_session(&self, index: usize) -> anyhow::Result<Session> {
+        let p = &self.panes[index];
+        if let Some(target) = p.target.clone() {
+            let id = p.container_id.clone()
+                .ok_or_else(|| anyhow::anyhow!("容器身份不可用，请从主机重新进入"))?;
+            Session::connect_pinned(&p.host, target, id, self.wake.clone(), p.link.clone())
+        } else {
+            let link = p.link.clone().filter(|l| !p.ended && l.socket().exists());
+            Session::connect_shared(&p.host, None, self.wake.clone(), link)
+        }
+    }
+
+    fn duplicate_session(&mut self, index: usize, split: bool) {
+        let opened = self.repeat_session(index);
+        self.accept_session(opened, split);
+    }
+
+    fn enter_container(&mut self, target: (String, String), id: String) {
+        let source = &self.panes[self.active];
+        let opened = Session::connect_pinned(
+            &source.host, target, id, self.wake.clone(), source.link.clone(),
+        );
+        self.accept_session(opened, false);
+    }
+
+    fn accept_session(&mut self, opened: anyhow::Result<Session>, split: bool) {
+        match opened {
             Ok(p) => {
                 self.peer = split.then_some(self.active);
                 self.panes.push(p);
@@ -1243,6 +1268,7 @@ fn main() {
                                             dirty = true
                                         }
                                         if p.take_route_change() {
+                                            s.tab_data[i].control.reset();
                                             reroute |= i == s.active;
                                             dirty |= s.tab_data[i].followed.take().is_some();
                                         }
@@ -1260,6 +1286,7 @@ fn main() {
                                         && s.stats.as_ref() != Some(&info)
                                     {
                                         if info.error.is_empty() {
+                                            s.tab_data[s.active].control.observe(&info.node, &info.hops);
                                             s.tab_data[s.active].followed = info.hops.last().cloned();
                                             if s.layout.compact() {
                                                 let label = info.hops.last().unwrap_or(&s.panes[s.active].host);
@@ -1268,7 +1295,6 @@ fn main() {
                                         }
                                         if info.error.is_empty() && s.stats.as_ref().is_some_and(|a| a.hops != info.hops || a.node != info.node) {
                                             s.revision = s.revision.wrapping_add(1);
-                                            s.message.clear();
                                             s.pending = None;
                                             s.manage = None;
                                             s.expanded_cards.clear();
@@ -1334,9 +1360,7 @@ fn main() {
                         hover_line: None,
                         manage: None,
                         pending: None,
-                        busy: false,
                         revision: 0,
-                        message: String::new(),
                         hosts: None,
                         host_matches: Default::default(),
                         scan: 0,

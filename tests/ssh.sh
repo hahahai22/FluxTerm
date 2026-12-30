@@ -79,7 +79,7 @@ WRAPPER
 chmod +x "$d/ssh"
 export PATH="$d:$PATH"
 if [ "${FT_SSH_DESKTOP:-}" = 1 ]; then
- xvfb-run -a -s '-screen 0 1440x900x24' dbus-run-session bash .github/packaging/window.sh
+ xvfb-run -a -s '-screen 0 1440x1000x24' dbus-run-session bash .github/packaging/window.sh
  exit 0
 fi
 export FT_TEST_KEY="$d/client" FT_HIDDEN_KEY="$d/moved"

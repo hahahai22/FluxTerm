@@ -88,10 +88,7 @@ impl Desk {
         }
     }
     pub(super) fn split_active(&mut self) {
-        let pane = &self.panes[self.active];
-        let host = pane.host.clone();
-        let target = pane.target.clone();
-        self.launch(&host, target, true);
+        self.duplicate_session(self.active, true);
     }
     pub(super) fn toggle_side(&mut self, cx: &mut Context<Self>) {
         self.layout.hidden = !self.layout.hidden;

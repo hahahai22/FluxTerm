@@ -1,6 +1,7 @@
 //! A numeric inspector for the focused terminal. Only re-sort and rebuild
 //! process links on a new sample or a change of sort order.
 use super::*;
+use super::placements::{Index as PlacementIndex, Scope};
 use fluxterm::monitor::Container;
 use std::{cmp::Ordering, collections::BTreeSet};
 
@@ -15,7 +16,7 @@ fn container_range(page: usize, total: usize) -> std::ops::Range<usize> {
 
 pub(super) struct CardState {
     groups: Vec<Vec<usize>>,
-    totals: Vec<Option<String>>,
+    pub(super) map: PlacementIndex,
     column: usize,
     descending: bool,
     open: BTreeSet<String>,
@@ -30,7 +31,7 @@ impl Default for CardState {
     fn default() -> Self {
         Self {
             groups: Vec::new(),
-            totals: Vec::new(),
+            map: PlacementIndex::default(),
             column: 0,
             descending: false,
             open: BTreeSet::new(),
@@ -68,7 +69,7 @@ impl CardState {
     }
 
     pub(super) fn usage(&self, i: usize) -> Option<&str> {
-        self.totals.get(i).and_then(Option::as_deref)
+        self.map.usage(i)
     }
 
     fn sort(&mut self, sample: &Snapshot) {
@@ -80,17 +81,23 @@ impl CardState {
     }
 
     fn follow(&mut self, sample: &Snapshot, index: usize) {
-        self.page = index / PAGE_SIZE;
+        if !self.map.rows.contains(&index) {
+            self.map.filter(sample, Scope::Machine);
+        }
+        self.page = self.map.rows.iter().position(|&i| i == index).unwrap_or(0) / PAGE_SIZE;
         self.open.clear();
-        for d in &sample.devices {
-            if d.owners.iter().any(|group| group.container == Some(index)) {
-                self.open.insert(d.key.clone());
-            }
+        for &(device, _) in &self.map.entries[index].cards {
+            self.open.insert(sample.devices[device].key.clone());
         }
     }
 
     pub(super) fn sync(&mut self, sample: &Snapshot) {
-        self.page = container_range(self.page, sample.containers.len()).start / PAGE_SIZE;
+        let old_scope = self.map.scope.clone();
+        self.map.sample(sample);
+        if self.map.scope != old_scope { self.page = 0; }
+        self.page = container_range(self.page, self.map.rows.len()).start / PAGE_SIZE;
+        self.open.retain(|key| sample.devices.iter().any(|d| d.key == *key));
+        self.full.retain(|key| sample.devices.iter().any(|d| d.key == *key));
         self.groups.clear();
         let mut models = std::collections::HashMap::new();
         for (i, model) in sample.models.iter().enumerate() {
@@ -101,33 +108,6 @@ impl CardState {
             self.groups[slot].push(i);
         }
         self.sort(sample);
-        // Do not parse rounded per-card labels. Sum the actual PID samples
-        // after ownership deduplication and preserve the partial-data marker.
-        let mut usage = vec![(0.0, 0usize, 0usize); sample.containers.len()];
-        for d in &sample.devices {
-            for group in &d.owners {
-                let Some(index) = group.container else { continue };
-                let (total, known, all) = &mut usage[index];
-                for p in &group.processes {
-                    *all += 1;
-                    if let Some(mib) = p.mib {
-                        *total += mib;
-                        *known += 1;
-                    }
-                }
-            }
-        }
-        self.totals = usage.into_iter().map(|(total, known, all)| {
-            if all == 0 { return None; }
-            if known == 0 { return Some("—".to_string()); }
-            let prefix = if known < all { "≥" } else { "" };
-            let n = if total >= 1024. {
-                format!("{:.1} GiB", total / 1024.)
-            } else {
-                fluxterm::ownership::size(Some(total))
-            };
-            Some(format!("{prefix}{n}"))
-        }).collect();
         if self.selected.is_some() {
             if let Some(i) = sample.containers.iter().position(|c| self.linked(c))
                 && self.usage(i).is_some()
@@ -142,11 +122,13 @@ impl CardState {
             // Open only once per target. A refresh must never re-open a
             // collapsed card or jump to a different process while reading.
             let hot = sample.gpus.iter().enumerate()
+                .filter(|(i, _)| self.map.cards[*i].unique)
                 .filter_map(|(i, g)| Some((i, reading(&g[1])?)))
                 .max_by(|(i, a), (j, b)| a.total_cmp(b).then(j.cmp(i)));
-            let index = hot.map_or(0, |(i, _)| i);
-            self.open.insert(sample.devices[index].key.clone());
-            self.initialized = true;
+            if let Some(index) = hot.map(|(i, _)| i).or_else(|| self.map.cards.iter().position(|c| c.unique)) {
+                self.open.insert(sample.devices[index].key.clone());
+                self.initialized = true;
+            }
         }
     }
 }
@@ -206,6 +188,41 @@ fn rule() -> Div {
 }
 
 impl Desk {
+    fn scope_bar(&self, sample: &Snapshot, cx: &mut Context<Self>) -> Div {
+        let map = &self.expanded_cards.map;
+        let revision = self.revision;
+        let mut bar = div().flex_none().flex().items_center().flex_wrap().gap_1().mt_1().mb_1();
+        let item = |index: usize, name: String, value: Scope| {
+            let chosen = map.scope == value;
+            div().id(("card-filter", index)).cursor_pointer().px_2().h(px(24.))
+                .flex().items_center().text_size(px(11.)).rounded_md()
+                .text_color(rgb(if chosen { ui().accent } else {ui().muted}))
+                .when(chosen, |d| d.bg(rgb(ui().active)))
+                .when(!chosen, |d| d.hover(|d| d.bg(rgb(ui().hover)).text_color(rgb(ui().fg))))
+                .child(name)
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    if revision != s.revision { return; }
+                    let Some(a) = &s.stats else { return };
+                    let state = &mut s.expanded_cards;
+                    state.map.filter(a, value.clone());
+                    state.selected = None;
+                    state.page = 0;
+                    s.manage = None;
+                    cx.notify();
+                }))
+        };
+        bar = bar.child(item(0, "整机".into(), Scope::Machine));
+        for (i, card) in map.cards.iter().enumerate() {
+            if !card.unique { continue; }
+            let name = format!("{} · {}", card.label, card.count);
+            bar = bar.child(item(i+1, name, Scope::Card(sample.devices[i].key.clone())));
+        }
+        if map.unlinked > 0 || map.scope == Scope::Unlinked {
+            bar = bar.child(item(map.cards.len()+1, format!("未关联 · {}", map.unlinked), Scope::Unlinked));
+        }
+        bar
+    }
+
     fn container_pager(&self, total: usize, cx: &mut Context<Self>) -> Div {
         let range = container_range(self.expanded_cards.page, total);
         let page = range.start / PAGE_SIZE;
@@ -219,9 +236,8 @@ impl Desk {
                 .text_color(rgb(if enabled { ui().accent } else { ui().muted }))
                 .when(enabled, |d| d.cursor_pointer().hover(|d| d.bg(rgb(ui().hover)))
                     .on_click(cx.listener(move |s, _, _, cx| {
-                        let Some(a) = &s.stats else { return };
                         let state = &mut s.expanded_cards;
-                        state.page = container_range(target, a.containers.len()).start / PAGE_SIZE;
+                        state.page = container_range(target, state.map.rows.len()).start / PAGE_SIZE;
                         // An explicit page change ends owner tracking. Keep
                         // the open cards, and don't snap back on refresh.
                         state.selected = None;
@@ -506,7 +522,8 @@ impl Desk {
                 for &i in group {
                     let card = &a.devices[i];
                     let key = card.key.clone();
-                    let open = state.open.contains(&key);
+                    let valid = state.map.cards[i].unique;
+                    let open = valid && state.open.contains(&key);
                     let values = &a.gpus[i];
                     let mut row = grid().h(px(33.));
                     for (j, text) in values.iter().enumerate() {
@@ -518,17 +535,18 @@ impl Desk {
                             _ => ui().fg,
                         };
                         let label = if j == 0 {
-                            format!("{} {text}", if open { "▾" } else { "▸" })
+                            format!("{} {text}", if !valid { "?" } else if open { "▾" } else { "▸" })
                         } else {
                             text.clone()
                         };
                         row = row.child(column(width, j).text_color(rgb(color)).child(label));
                     }
                     side = side.child(
-                        row.id(("gpu", i)).cursor_pointer()
+                        row.id(("gpu", i)).when(valid, |d| d.cursor_pointer())
                             .when(open, |d| d.bg(rgb(ui().active)))
                             .hover(|d| d.bg(rgb(ui().hover)))
                             .on_click(cx.listener(move |s, _, _, cx| {
+                                if !valid { return; }
                                 let state = &mut s.expanded_cards;
                                 state.selected = None;
                                 if !state.open.remove(&key) {
@@ -542,12 +560,6 @@ impl Desk {
                     }
                 }
             }
-            if !a.unmapped.is_empty() {
-                side = side.child(small(format!("卡号待核对 · {} 条记录", a.unmapped.len())).mt_2());
-                for line in &a.unmapped {
-                    side = side.child(small(line.clone()))
-                }
-            }
             side = side.child(rule()).child(
                 div().flex().items_center().justify_between().h(px(32.))
                     .child(small("显存合计"))
@@ -556,13 +568,28 @@ impl Desk {
         } else {
             side = side.child(small("未读到加速卡指标 · 检查驱动及命令路径"))
         }
+        if state.map.cards.iter().any(|c| !c.unique) {
+            side = side.child(small("? 设备标识缺失或重复，已暂停对应的进程关联").mt_2());
+        }
+        if !a.unmapped.is_empty() {
+            side = side.child(small(format!("卡号待核对 · {} 条记录", a.unmapped.len())).mt_2());
+            for line in &a.unmapped { side = side.child(small(line.clone())) }
+        }
+        let node = if a.node.is_empty() { hops.last().unwrap_or(&host) } else { &a.node };
+        let total = state.map.rows.len();
+        let caption = if state.map.scope == Scope::Machine { node.clone() }
+            else { format!("{} · {total}/{}",node, a.containers.len()) };
         side = side.child(rule())
             .child(title("▣", "主机", None, a.cores.clone()))
             .child(metric("CPU", &a.load, &a.cpu))
             .child(metric("内存", &a.capacity, &a.ram))
             .child(rule())
-            .child(title("⬡", "容器", Some(a.containers.len()), a.engines.join(" / ")));
-        if !self.message.is_empty() {
+            .child(title("⬡", "容器", Some(total), caption));
+        if !a.containers.is_empty() && (!a.devices.is_empty() || state.map.scope != Scope::Machine) {
+            side = side.child(self.scope_bar(a, cx))
+        }
+        let control = &self.tab_data[self.active].control;
+        if !control.message.is_empty() {
             side = side.child(
                 div()
                     .flex_none()
@@ -570,8 +597,8 @@ impl Desk {
                     .bg(rgb(ui().raised))
                     .rounded_md()
                     .p_2()
-                    .child(self.message.clone())
-                    .when(!self.busy, |d| {
+                    .child(control.message.clone())
+                    .when(!control.busy, |d| {
                         d.child(
                             div()
                                 .id("clear-result")
@@ -579,7 +606,7 @@ impl Desk {
                                 .text_color(rgb(ui().accent))
                                 .child("关闭")
                                 .on_click(cx.listener(|s, _, _, cx| {
-                                    s.message.clear();
+                                    s.tab_data[s.active].control.message.clear();
                                     cx.notify()
                                 })),
                         )
@@ -589,12 +616,17 @@ impl Desk {
         if !hops.is_empty() && !a.containers.is_empty() {
             side = side.child(small("跟随 SSH · 只读监控"));
         }
-        let total = a.containers.len();
         if total > PAGE_SIZE {
             side = side.child(self.container_pager(total, cx))
         }
-        for i in container_range(state.page, total) {
+        for pos in container_range(state.page, total) {
+            let i = state.map.rows[pos];
             side = side.child(self.container_row(i, &a.containers[i], cx))
+        }
+        if !a.containers.is_empty() && total == 0 {
+            side = side.child(small(if state.map.scope == Scope::Unlinked {
+                "本轮所有容器均已关联到卡"
+            } else { "本轮未匹配到该卡的容器" }));
         }
         if a.containers.is_empty() {
             side = side.child(small(if a.engines.is_empty() && a.warnings.iter().any(|w| w.starts_with("docker") || w.starts_with("podman")) {

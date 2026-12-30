@@ -44,9 +44,21 @@ fn transport() {
     println!("SSH GPU sample verified using only the existing connection");
     if let Ok(id) = std::env::var("FT_TEST_CONTAINER") {
         use monitor::Action::*;
+        assert_eq!(std::env::var("GITHUB_ACTIONS").unwrap(), "true");
+        assert_eq!(std::env::var("FT_RUNNER").unwrap(), "github-hosted");
         let name = std::env::var("FT_TEST_NAME").unwrap();
-        assert!(name.starts_with("fluxterm-test-"));
-        assert_eq!(id.len(), 64);
+        let replacement = std::env::var("FT_TEST_REPLACEMENT").unwrap();
+        assert_eq!(name, format!(
+            "fluxterm-test-{}-{}",
+            std::env::var("GITHUB_RUN_ID").unwrap(),
+            std::env::var("GITHUB_RUN_ATTEMPT").unwrap(),
+        ));
+        assert_ne!(id, replacement);
+        for (cid, expected) in [(&id, format!("/{name}")), (&replacement, format!("/{name}-new"))] {
+            assert_eq!(cid.len(), 64);
+            assert!(cid.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert_eq!(docker(&["inspect", "--format", "{{.Name}}", cid]), expected);
+        }
         for (action, running) in [
             (Start, true),
             (Restart, true),
@@ -64,17 +76,28 @@ fn transport() {
                 .expect("CI container");
             rt.block_on(monitor::control(alias, Some(&link), c, action))
                 .unwrap();
-            let actual = std::process::Command::new("docker")
-                .args(["inspect", "--format", "{{.State.Running}}", &id])
-                .output()
-                .unwrap();
-            assert!(actual.status.success());
             assert_eq!(
-                String::from_utf8_lossy(&actual.stdout).trim(),
+                docker(&["inspect", "--format", "{{.State.Running}}", &id]),
                 running.to_string()
             );
             println!("SSH Docker {action:?} verified");
+            if matches!(action, Restart) {
+                let screen = pinned_shell(alias, &link, &name, &id);
+                assert!(screen.contains("pin-original-63"), "{screen}");
+                println!("SSH pinned exec verified on the authenticated connection");
+            }
         }
+        // The first container is stopped. Reuse its display name on a
+        // different live container, without touching anything outside the fixture.
+        docker(&["rename", &id, &format!("{name}-retired")]);
+        docker(&["rename", &replacement, &name]);
+        docker(&["start", &replacement]);
+        let live = pinned_shell(alias, &link, &name, &replacement);
+        assert!(live.contains("pin-replacement-63"), "{live}");
+        let stale = pinned_shell(alias, &link, &name, &id);
+        assert!(!stale.contains("pin-replacement-63"), "{stale}");
+        assert!(stale.contains("not running") || stale.contains("stopped container"), "{stale}");
+        println!("SSH pinned exec rejected the stopped ID despite name reuse");
     }
     pane.send("echo flux-$((9*7))\rexit\r");
     let mut screen = String::new();
@@ -89,6 +112,37 @@ fn transport() {
         }
     }
     panic!("missing remote output {screen}");
+}
+
+fn docker(args: &[&str]) -> String {
+    let result = std::process::Command::new("docker").args(args).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    String::from_utf8(result.stdout).unwrap().trim().to_owned()
+}
+
+fn pinned_shell(alias: &str, link: &fluxterm::ssh::Link, name: &str, id: &str) -> String {
+    let (wake, _rx) = tokio::sync::mpsc::channel(1);
+    let mut pane = Session::connect_pinned(
+        alias,
+        ("docker".into(), name.into()),
+        id.to_owned(),
+        wake,
+        Some(link.clone()),
+    ).unwrap();
+    assert_eq!(pane.container_id.as_deref(), Some(id));
+    assert_eq!(pane.link.as_ref().unwrap().socket(), link.socket());
+    // Only an executed command, not terminal echo, can produce the expected marker.
+    for tick in 0..400 {
+        thread::sleep(Duration::from_millis(25));
+        pane.poll();
+        if pane.ended {
+            return pane.lines().iter().flatten().map(|cell| cell.0).collect();
+        }
+        if tick % 40 == 10 {
+            pane.send("echo pin-$FT_PIN_SAMPLE-$((9*7)); exit\r");
+        }
+    }
+    panic!("pinned shell did not exit");
 }
 
 // The loopback shells share an isolated fixture directory. A checkpoint

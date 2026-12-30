@@ -104,7 +104,7 @@ for i in {1..5}; do
       import -window root /tmp/Rename.png
       xdotool key Return
       sleep .8
-      xdotool mousemove --window "$win" 1160 618 click 1
+      xdotool mousemove --window "$win" 1160 644 click 1
       sleep 2
       xdotool getwindowname "$win"
       xdotool mousemove --window "$win" 316 24 mousedown 1

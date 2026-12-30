@@ -54,6 +54,7 @@ impl Card {
 }
 pub(crate) fn normalize(raw: &str) -> String {
     let mut out = String::new();
+    let mut table = "";
     let mut npu = None::<Card>;
     let mut board = None::<Card>;
     let mut headers = Vec::new();
@@ -69,6 +70,17 @@ pub(crate) fn normalize(raw: &str) -> String {
             out.push('\n');
             continue;
         };
+        // probe.sh streams one vendor table at a time. A truncated table
+        // must not supply a pending board or column layout to the next CLI.
+        if kind != table {
+            table = kind;
+            npu = None;
+            board = None;
+            headers.clear();
+            amd_current = None;
+            xpu_header = false;
+            dual_memory = false;
+        }
         detected.insert(kind);
         let cols: Vec<_> = row
             .trim()
@@ -118,6 +130,7 @@ pub(crate) fn normalize(raw: &str) -> String {
             }
             "NPU" if cols.len() >= 3 => {
                 if cols[2].contains("AICore") {
+                    npu = None;
                     dual_memory = cols[2].contains("HBM") && cols[2].contains("Memory-Usage");
                     continue;
                 }
@@ -156,6 +169,9 @@ pub(crate) fn normalize(raw: &str) -> String {
                 }
             }
             "XPU" | "MLU" if cols.len() >= 3 => {
+                if cols[1].contains("Memory-Usage") {
+                    board = None;
+                }
                 if row.contains("XPU-Util") || row.contains("KUNLUNXIN") {
                     xpu_header = true
                 }
@@ -314,6 +330,34 @@ mod tests {
             "ACC|AMD|GPU: 2\nACC|AMD|  GFX_ACTIVITY: 49 %\nACC|AMD|  CURRENT_SOCKET_POWER: 235 W\nACC|AMD|  TOTAL_VRAM: 65536 MB\nACC|AMD|  USED_VRAM: 32768 MB\n",
         );
         assert_eq!(s.gpus[0], ["#2", "49%", "50%", "235 W", "—"]);
+    }
+    #[test]
+    fn truncated_xpu_cannot_create_an_mlu_owner() {
+        let s = Snapshot::parse(concat!(
+            "ACC|XPU|| Fan Temp | Memory-Usage | XPU-Util |\n",
+            "ACC|XPU|| 0 P800 OAM N/A | 0000:02:00.0 | 0 |\n",
+            "ACC|MLU|| 0% 44C 111 W/ 250 W | 8192 MiB/ 16384 MiB | FULL Default |\n",
+            "PROC|MLU-0|42|256|host|worker|0|smi\n",
+            "ACC|MLU|| 1 / MLU370-X8 v1.0 | 0000:09:00.0 | 43% N/A |\n",
+            "ACC|MLU|| 0% 42C 111 W/ 250 W | 4096 MiB/ 16384 MiB | FULL Default |\n",
+        ));
+        assert_eq!(s.models, ["寒武纪 MLU370-X8"]);
+        assert_eq!(s.devices[0].key, "MLU-1");
+        assert_eq!(s.devices[0].count, 0);
+        assert_eq!(s.unmapped.len(), 1);
+        assert!(s.unmapped[0].contains("MLU-0"));
+    }
+    #[test]
+    fn new_headers_discard_incomplete_boards() {
+        let s = Snapshot::parse(concat!(
+            "ACC|NPU|| 0 910B2 | OK | 260.3 58  1 / 2 |\n",
+            "ACC|NPU|| Chip | Bus-Id | AICore(%) HBM-Usage(MB) |\n",
+            "ACC|NPU|| 0 | 0000:51:00.0 | 89 32768 / 65536 |\n",
+            "ACC|MLU|| 0 / MLU370-X8 v1.0 | 0000:09:00.0 | 43% N/A |\n",
+            "ACC|MLU|| Fan Temp | Memory-Usage | MLU-Util |\n",
+            "ACC|MLU|| 0% 44C 111 W/ 250 W | 8192 MiB/ 16384 MiB | FULL Default |\n",
+        ));
+        assert!(s.devices.is_empty());
     }
     #[test]
     fn mixed_devices() {

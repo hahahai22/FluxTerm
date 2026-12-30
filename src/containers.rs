@@ -4,13 +4,14 @@ use fluxterm::monitor::{Action, Container, Snapshot, control};
 use gpui::{prelude::*, *};
 
 fn still_running(a: &Snapshot, id: &str, target: &(String, String)) -> bool {
-    a.error.is_empty() && a.hops.is_empty() && a.containers.iter().any(|item| {
+    id.len() == 64 && a.error.is_empty() && a.hops.is_empty() && a.containers.iter().any(|item| {
         item.engine == target.0 && item.name == target.1 && item.id == id && item.status == "running"
     })
 }
 
 impl Desk {
     pub(super) fn container_row(&self, index: usize, c: &Container, cx: &mut Context<Self>) -> Div {
+        let revision = self.revision;
         let running = c.status == "running";
         let key = if c.id.is_empty() {
             format!("{}-name-{}", c.engine, c.name)
@@ -19,7 +20,7 @@ impl Desk {
         };
         let expanded = self.manage.as_ref() == Some(&key);
         let available =
-            !self.panes[self.active].ended && !self.paused && self.visible && !self.busy
+            !self.panes[self.active].ended && !self.paused && self.visible && !self.tab_data[self.active].control.busy
                 && self.stats.as_ref().is_some_and(|a| a.error.is_empty() && a.hops.is_empty());
         let linked = self.expanded_cards.linked(c);
         let usage = self.expanded_cards.usage(index);
@@ -45,8 +46,7 @@ impl Desk {
                 line.child(small(if running { c.engine.clone() } else {
                         format!("{} · {}", c.engine, c.state())
                     }))
-                    .when(running && available, |d| {
-                        let revision = self.revision;
+                    .when(running && available && !c.actions().is_empty(), |d| {
                         let id = c.id.clone();
                         let target = (c.engine.clone(), c.name.clone());
                         d.child(
@@ -56,14 +56,13 @@ impl Desk {
                                 .text_color(rgb(ui().accent))
                                 .child("进入 ↗")
                                 .on_click(cx.listener(move |s, _, _, cx| {
-                                    if s.revision != revision || s.paused || s.busy || !s.visible
+                                    if s.revision != revision || s.paused || s.tab_data[s.active].control.busy || !s.visible
                                         || s.panes[s.active].ended
                                         || !s.stats.as_ref().is_some_and(|a| still_running(a, &id, &target))
                                     {
                                         return;
                                     }
-                                    let host = s.panes[s.active].host.clone();
-                                    s.launch(&host, Some(target.clone()), false);
+                                    s.enter_container(target.clone(), id.clone());
                                     cx.notify()
                                 })),
                         )
@@ -79,6 +78,7 @@ impl Desk {
                                 .hover(|d| d.bg(rgb(ui().hover)))
                                 .child(if expanded { "收起" } else { "···" })
                                 .on_click(cx.listener(move |s, _, _, cx| {
+                                    if revision != s.revision { return; }
                                     s.manage = (!expanded).then(|| key.clone());
                                     cx.notify()
                                 })),
@@ -90,14 +90,31 @@ impl Desk {
                 .child(small(c.usage.clone()).truncate())
                 .child(small(c.mem.clone()).truncate());
             info = if let Some(value) = usage {
-                let label = small(format!("显存 {value}")).text_color(rgb(ui().accent));
+                let label = small(format!("总显存 {value}")).text_color(rgb(ui().accent));
                 info.child(self.owner_link(label, "vram", c, cx))
             } else {
                 info.child(small(c.percent.clone()))
             };
             row = row.child(info);
-            if linked || expanded {
-                row = row.child(small(format!("显存  {}", c.vram)).text_color(rgb(ui().accent)));
+            let map = &self.expanded_cards.map;
+            let footprint = &map.entries[index];
+            if !footprint.cards.is_empty() {
+                let mut cards = div().flex().flex_wrap().gap_1().mt_1();
+                for (device, value) in &footprint.cards {
+                    let card = &map.cards[*device];
+                    let focused = matches!(&map.scope, super::placements::Scope::Card(key)
+                        if self.stats.as_ref().is_some_and(|s| s.devices[*device].key == *key));
+                    let label = small(format!("{}  {}", card.label, value))
+                        .flex_none().px_1().rounded_sm().bg(rgb(ui().raised))
+                        .text_color(rgb(if focused { ui().accent } else { ui().fg }));
+                    cards = cards.child(self.owner_link(label, &format!("card-{device}"), c, cx));
+                }
+                row = row.child(cards);
+            } else if running {
+                let incomplete = self.stats.as_ref().is_none_or(|s| s.devices.is_empty()
+                    || !s.unmapped.is_empty() || !s.warnings.is_empty());
+                let hint = if incomplete { "未获得用卡信息" } else { "未观测到用卡" };
+                row = row.child(small(hint).mt_1());
             }
         }
         if expanded && available {
@@ -126,6 +143,7 @@ impl Desk {
                         .text_color(rgb(color))
                         .child(action.label())
                         .on_click(cx.listener(move |s, _, _, cx| {
+                            if revision != s.revision || s.tab_data[s.active].control.busy { return; }
                             s.ime.clear();
                             s.pending = Some((item.clone(), action));
                             cx.notify()
@@ -144,6 +162,22 @@ impl Desk {
         width: f32,
         cx: &mut Context<Self>,
     ) -> Div {
+        let host = &self.panes[self.active].host;
+        let node = self.stats.as_ref().map(|a| a.node.as_str()).unwrap_or_default();
+        let machine = if node.is_empty() || node == host.as_str() {
+            host.clone()
+        } else {
+            format!("{node} ({host})")
+        };
+        let impact = self.stats.as_ref().and_then(|a| {
+            let i = a.containers.iter().position(|item| item.engine == c.engine && item.id == c.id)?;
+            let map = &self.expanded_cards.map;
+            let devices = &map.entries.get(i)?.cards;
+            if devices.is_empty() { return None; }
+            let labels = devices.iter().map(|(d, _)| map.cards[*d].label.as_str())
+                .collect::<Vec<_>>().join("、");
+            Some(format!("操作影响整个容器，当前关联 {labels}"))
+        });
         let warning = match action {
             Action::Kill => "立即发送 SIGKILL，未保存的训练进度可能丢失。",
             Action::Stop => "容器内任务将中断，超时后可能被强制终止。",
@@ -171,10 +205,11 @@ impl Desk {
                     )))
                     .child(div().mt_2().child(small(format!(
                         "{} · {} · {}",
-                        self.panes[self.active].host,
+                        machine,
                         c.engine,
                         &c.id[..12]
                     ))))
+                    .when_some(impact, |d, text| d.child(small(text).mt_2()))
                     .child(div().mt_2().text_color(rgb(ui().warning)).child(warning))
                     .child(
                         div()
@@ -225,7 +260,7 @@ impl Desk {
         };
         cx.notify();
         let p = &self.panes[self.active];
-        if self.busy
+        if self.tab_data[self.active].control.busy
             || self.paused
             || p.ended
             || !self.visible
@@ -239,7 +274,7 @@ impl Desk {
                 })
             })
         {
-            self.message = "状态已变，请刷新后重试".into();
+            self.tab_data[self.active].control.message = "状态已变，请刷新后重试".into();
             return;
         }
         let host = p.host.clone();
@@ -251,10 +286,11 @@ impl Desk {
             action.label(),
             item.name
         );
-        self.busy = true;
-        self.message = format!("{label} …");
+        self.tab_data[self.active].control.busy = true;
+        self.tab_data[self.active].control.message = format!("{label} …");
         self.manage = None;
-        let revision = self.revision;
+        let source = self.tab_data[self.active].id;
+        let epoch = self.tab_data[self.active].control.epoch;
         let job = self
             .rt
             .spawn(async move { control(&host, link.as_ref(), &item, action).await });
@@ -265,12 +301,11 @@ impl Desk {
                 Err(_) => format!("{label} · 结果未知，请刷新"),
             };
             let _ = weak.update(cx, |s, cx| {
-                s.busy = false;
-                if s.revision == revision {
-                    s.message = result;
-                    s.refresh(s.active);
+                let Some(i) = s.tab_data.iter().position(|tab| tab.id == source) else { return; };
+                if s.tab_data[i].control.finish(epoch, result) && i == s.active {
+                    s.refresh(i);
+                    cx.notify();
                 }
-                cx.notify()
             });
         })
         .detach();

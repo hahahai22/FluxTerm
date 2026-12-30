@@ -28,9 +28,39 @@ pub struct Device {
 struct Parts<'a> {
     kfd: bool,
     name: &'a str,
-    owner: &'a str,
+    has_owner: bool,
     values: BTreeMap<&'a str, Option<f64>>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Origin<'a> {
+    Unknown,
+    Host,
+    Container(&'a str),
+    Conflict,
+}
+
+impl<'a> Origin<'a> {
+    fn observed(cgroup: &'a str) -> Option<Self> {
+        match cgroup {
+            "host" => Some(Self::Host),
+            id if id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                Some(Self::Container(id))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// A single placeholder still isn't a device identity. Preserve the original
+/// key for exact joins; this predicate only rejects unusable identifiers.
+pub fn usable_key(key: &str) -> bool {
+    let value = key.trim().trim_matches(['[', ']']).trim();
+    !value.is_empty() && !key.chars().any(char::is_control)
+        && !["-", "—", "?", "n/a", "na", "none", "null", "unknown", "not supported"]
+            .iter().any(|s| value.eq_ignore_ascii_case(s))
+}
+
 pub fn size(mib: Option<f64>) -> String {
     match mib {
         None => "—".into(),
@@ -59,6 +89,9 @@ fn sum(rows: &[Process]) -> String {
 }
 pub(crate) fn attach(s: &mut Snapshot, log: &str) {
     let mut raw = BTreeMap::<(&str, u32), Parts>::new();
+    // PIDs are host-local and may be reused. Never carry this map into
+    // another sample, and never infer ownership for an unobserved card.
+    let mut origins = HashMap::<u32, Origin>::new();
     let mut fields = Vec::<&str>::with_capacity(9);
     for line in log.lines().filter(|l| l.starts_with("PROC|")) {
         fields.clear();
@@ -77,6 +110,17 @@ pub(crate) fn attach(s: &mut Snapshot, log: &str) {
             continue;
         }
         let entry = raw.entry((*key, pid)).or_default();
+        // Source priority applies to memory readings, not to identity.
+        // If observations disagree, exclude this PID from all container
+        // totals while retaining its per-card memory and process rows.
+        if let Some(origin) = Origin::observed(*cg) {
+            entry.has_owner = true;
+            origins.entry(pid).and_modify(|current| {
+                if *current != origin {
+                    *current = Origin::Conflict;
+                }
+            }).or_insert(origin);
+        }
         if *src == "kfd" && !entry.kfd {
             entry.kfd = true;
             entry.values.clear()
@@ -85,7 +129,6 @@ pub(crate) fn attach(s: &mut Snapshot, log: &str) {
             continue;
         }
         entry.name = (*name).trim();
-        entry.owner = *cg;
         let value = mem
             .parse::<f64>()
             .ok()
@@ -105,12 +148,15 @@ pub(crate) fn attach(s: &mut Snapshot, log: &str) {
     }
     let mut lookup = BTreeMap::new();
     for (i, d) in s.devices.iter().enumerate() {
+        if !usable_key(&d.key) {
+            continue;
+        }
         lookup
             .entry(d.key.as_str())
             .and_modify(|id| *id = None)
             .or_insert(Some(i));
     }
-    let mut grouped = BTreeMap::<(usize, &str), Vec<Process>>::new();
+    let mut grouped = BTreeMap::<(usize, Origin), Vec<Process>>::new();
     for ((key, pid), p) in raw {
         let name = if p.name.is_empty() {
             "—".into()
@@ -127,8 +173,9 @@ pub(crate) fn attach(s: &mut Snapshot, log: &str) {
                 .push(format!("{key} · PID {pid} {name} · {}", size(mib)));
             continue;
         };
+        let origin = if p.has_owner { origins[&pid] } else { Origin::Unknown };
         grouped
-            .entry((i, p.owner))
+            .entry((i, origin))
             .or_default()
             .push(Process { pid, name, mib });
     }
@@ -137,8 +184,8 @@ pub(crate) fn attach(s: &mut Snapshot, log: &str) {
     // all cards so a shared ID can never be assigned to the wrong engine.
     let mut matches = HashMap::<&str, (usize, usize)>::new();
     for &(_, owner) in grouped.keys() {
-        if !owner.is_empty() {
-            matches.entry(owner).or_default();
+        if let Origin::Container(id) = owner {
+            matches.entry(id).or_default();
         }
     }
     for (i, c) in s.containers.iter().enumerate() {
@@ -149,6 +196,9 @@ pub(crate) fn attach(s: &mut Snapshot, log: &str) {
             *count += 1;
         }
     }
+    if matches.values().any(|&(_, count)| count > 1) {
+        s.warnings.push("容器 ID 匹配多条运行记录，相关显存未分配到容器".into());
+    }
     for ((i, owner), mut rows) in grouped {
         rows.sort_by(|a, b| {
             b.mib
@@ -156,7 +206,10 @@ pub(crate) fn attach(s: &mut Snapshot, log: &str) {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         let usage = sum(&rows);
-        let container = matches.get(owner).and_then(|&(i, n)| (n == 1).then_some(i));
+        let container = match owner {
+            Origin::Container(id) => matches.get(id).and_then(|&(i, n)| (n == 1).then_some(i)),
+            _ => None,
+        };
         let label = if let Some(index) = container {
             let c = &mut s.containers[index];
             let vendor = match s.devices[i].key.split('-').next().unwrap_or("") {
@@ -174,12 +227,16 @@ pub(crate) fn attach(s: &mut Snapshot, log: &str) {
                 c.vram.push_str(&format!("  ·  {text}"))
             }
             format!("{} · {}", c.name, c.engine)
-        } else if owner == "host" {
-            "宿主机".into()
-        } else if owner.len() == 64 && owner.bytes().all(|b| b.is_ascii_hexdigit()) {
-            format!("容器 {}…", &owner[..12])
         } else {
-            "归属未知".into()
+            match owner {
+                Origin::Host => "宿主机".into(),
+                Origin::Unknown => "归属未知".into(),
+                Origin::Conflict => "归属冲突".into(),
+                Origin::Container(id) if matches[id].1 == 0 => {
+                    format!("容器 {}… · 未匹配", &id[..12])
+                }
+                Origin::Container(id) => format!("容器 {}…", &id[..12]),
+            }
         };
         let card = &mut s.devices[i];
         card.count += rows.len();
@@ -200,6 +257,69 @@ pub(crate) fn attach(s: &mut Snapshot, log: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn placeholders_and_duplicate_keys_keep_processes_unmapped() {
+        let id = "c".repeat(64);
+        for key in ["", "  ", "-", "—", "?", "N/A", "[n/a]", " Unknown ", "[Not Supported]"] {
+            assert!(!usable_key(key));
+            let s = Snapshot::parse(&format!(
+                "BOX|docker|{id}|train|running\nGPU|0|{key}|H100|40|512|8192|50|80|33\n\
+                 PROC|{key}|12|256|{id}|worker|0|smi"
+            ));
+            assert!(s.devices[0].owners.is_empty());
+            assert_eq!(s.unmapped.len(), 1);
+            assert_eq!(s.containers[0].vram, "—");
+        }
+        let s = Snapshot::parse("GPU|0|same|H100|40|512|8192|50|80|33\n\
+            GPU|1|same|H100|40|512|8192|50|80|33\nPROC|same|12|256|host|task|0|smi");
+        assert_eq!(s.unmapped.len(), 1);
+        assert!(s.devices.iter().all(|d| d.count == 0));
+    }
+
+    #[test]
+    fn conflicting_pid_never_credits_a_container_in_either_order() {
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let setup = format!("BOX|docker|{a}|train|running\nBOX|podman|{b}|dev|running\n\
+            GPU|0|AMD-0|MI|30|1024|8192|90|100|45\nGPU|1|AMD-1|MI|30|1024|8192|90|100|45\n");
+        let rows = [
+            format!("PROC|AMD-0|12|16|{a}|worker|0|smi"),
+            format!("PROC|AMD-0|12|32|{b}|worker|0|kfd"),
+            format!("PROC|AMD-1|12|64|{a}|worker|0|smi"),
+        ];
+        let s = Snapshot::parse(&format!("{setup}{}", rows.join("\n")));
+        let mut reversed = rows;
+        reversed.reverse();
+        assert_eq!(s, Snapshot::parse(&format!("{setup}{}", reversed.join("\n"))));
+        assert!(s.containers.iter().all(|c| c.vram == "—"));
+        for (card, mib) in s.devices.iter().zip([32., 64.]) {
+            assert_eq!(card.count, 1);
+            assert_eq!(card.owners[0].processes[0].mib, Some(mib));
+            assert_eq!(card.owners[0].label, "归属冲突");
+            assert_eq!(card.owners[0].container, None);
+        }
+        let s = Snapshot::parse(&format!("{setup}{}\nPROC|AMD-1|12|64|host|worker|0|smi", reversed[2]));
+        assert!(s.devices.iter().all(|d| d.owners[0].label == "归属冲突"));
+    }
+
+    #[test]
+    fn missing_evidence_is_never_copied_from_another_card() {
+        let id = "a".repeat(64);
+        let other = "c".repeat(64);
+        let s = Snapshot::parse(&format!(
+            "BOX|docker|{id}|train|running\nGPU|0|a|H100|40|512|8192|50|80|33\n\
+             GPU|1|b|H100|40|512|8192|50|80|33\nPROC|a|19|256|{id}|worker|0|smi\n\
+             PROC|b|19|128|?|worker|0|smi\nPROC|b|20|64|host|task|0|smi\n\
+             PROC|b|21|32|{other}|task|0|smi"
+        ));
+        assert_eq!(s.containers[0].vram, "NV #0 256 MiB");
+        let owners = &s.devices[1].owners;
+        assert_eq!(owners[0].label, "归属未知");
+        assert_eq!(owners[1].label, "宿主机");
+        assert_eq!(owners[2].label, "容器 cccccccccccc… · 未匹配");
+        assert!(owners.iter().all(|o| o.container.is_none()));
+    }
+
     #[test]
     fn ambiguous_active_ids_do_not_receive_vram() {
         let id = "a".repeat(64);

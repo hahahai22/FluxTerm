@@ -4,7 +4,41 @@ use super::theme::ui;
 use super::{CachedRow, Desk};
 use gpui::{prelude::*, *};
 
+// Keep command feedback with its originating tab, even during a drag.
+// A tab can reconnect or follow an SSH hop while an action is in flight.
+#[derive(Default)]
+pub(super) struct ControlState {
+    pub busy: bool,
+    pub message: String,
+    pub epoch: u64,
+    node: String,
+    hops: Vec<String>,
+}
+impl ControlState {
+    pub fn reset(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.busy = false;
+        self.message.clear();
+        self.node.clear();
+        self.hops.clear();
+    }
+    pub fn observe(&mut self, node: &str, hops: &[String]) {
+        if self.node != node || self.hops != hops {
+            self.reset();
+            self.node.push_str(node);
+            self.hops.extend_from_slice(hops);
+        }
+    }
+    pub fn finish(&mut self, epoch: u64, message: String) -> bool {
+        if self.epoch != epoch || !self.busy { return false; }
+        self.busy = false;
+        self.message = message;
+        true
+    }
+}
+
 pub(super) struct Tab {
+    pub control: ControlState,
     pub id: usize,
     pub alias: String,
     pub followed: Option<String>,
@@ -16,6 +50,7 @@ impl Tab {
     pub fn new(id: usize) -> Self {
         Self {
             id,
+            control: ControlState::default(),
             alias: String::new(),
             followed: None,
             rows: Vec::new(),
@@ -299,15 +334,14 @@ impl Desk {
             return;
         };
         let host = self.panes[i].host.clone();
-        let target = self.panes[i].target.clone();
         match action {
             Action::Rename => self.begin_rename(i, cx),
             Action::Copy => cx.write_to_clipboard(ClipboardItem::new_string(host)),
-            Action::Duplicate => self.launch(&host, target, false),
+            Action::Duplicate => self.duplicate_session(i, false),
             Action::New => self.add(&host, false),
             Action::Split => {
                 self.select(i);
-                self.launch(&host, target, true)
+                self.duplicate_session(i, true)
             }
             Action::Retry => {
                 self.select(i);
@@ -499,6 +533,27 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::{display, relocate, remap};
+    #[test]
+    fn control_results_stay_on_tab_and_drop_after_reroute() {
+        let mut tabs = vec![super::Tab::new(4), super::Tab::new(7)];
+        tabs[0].control.observe("gpu", &[]);
+        tabs[0].control.busy = true;
+        let epoch = tabs[0].control.epoch;
+        relocate(&mut tabs, 0, 1);
+        assert_eq!(tabs[1].id, 4);
+        assert!(!tabs[0].control.busy);
+        tabs[1].control.observe("gpu", &[]);
+        assert!(tabs[1].control.finish(epoch, "done".into()));
+        assert!(tabs[0].control.message.is_empty());
+        let state = &mut tabs[1].control;
+        state.observe("gpu", &["jump".into()]);
+        assert!(state.message.is_empty());
+        state.busy = true;
+        assert!(!state.finish(epoch, "stale".into()));
+        assert!(state.busy);
+        state.observe("node2", &[]);
+        assert!(!state.busy);
+    }
     #[test]
     fn all_drag_positions_keep_both_panes() {
         for count in 2..9 {
