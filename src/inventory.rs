@@ -1,6 +1,7 @@
 //! Host-wide inventory. Never inherit a device filter or renumber the
 //! snapshot, as the cards, process owners and controls share row identities.
-use super::*;
+use super::{Desk, Overlay, Snapshot, small, ui};
+use gpui::{prelude::*, *};
 use super::sidebar::{PAGE_SIZE, container_range};
 
 #[derive(Default)]
@@ -192,7 +193,7 @@ impl Desk {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Browser, Snapshot};
     #[test]
     fn host_wide_search_preserves_indices_across_status_and_engine_filters() {
         let id = "a".repeat(64);
